@@ -1,0 +1,6 @@
+{
+  "name": "KitePulse — Flattrade Options Data Terminal",
+  "description": "Read-only NSE & BSE options market data terminal powered by Flattrade API v2 with live option chains, OI/PCR analytics, Black-Scholes Greeks, and TradingView charts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
