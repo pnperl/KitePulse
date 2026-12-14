@@ -1246,6 +1246,109 @@ app.post('/api/algo/evaluate', async (req, res) => {
   }
 });
 
+// Fast live quote checker for open paper positions (powers 10s + tab-wake hard SL/Target enforcement across all symbols & expiries)
+app.post('/api/paper/check-brackets', async (req, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ error: 'Invalid request body' });
+    return;
+  }
+
+  const requestedMode = parseDataMode(body['mode'] ?? 'groww');
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const session = getFlattradeSession(sid);
+  const rawPositions = Array.isArray(body['positions']) ? body['positions'] : [];
+
+  const positions = rawPositions
+    .slice(0, 12)
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const p = item as Record<string, unknown>;
+      const sym = parseSymbol(p['symbol'] ?? 'NIFTY');
+      const exch = String(p['exch'] || INDEX_CONFIGS[sym].optExch).toUpperCase();
+      const token = String(p['token'] || '').trim().slice(0, 24);
+      const tsym = String(p['tsym'] || '').trim().slice(0, 64);
+      const key = String(p['key'] || `${exch}|${token}`).slice(0, 48);
+      if (!VALID_EXCHANGES.has(exch) || (!token && !tsym)) return null;
+      return { key, symbol: sym, exch, token, tsym };
+    })
+    .filter((p): p is NonNullable<typeof p> => p !== null);
+
+  if (positions.length === 0) {
+    res.json({ quotes: {}, quotedAt: Date.now() });
+    return;
+  }
+
+  const bySymbol = new Map<IndexSymbol, typeof positions>();
+  for (const p of positions) {
+    const arr = bySymbol.get(p.symbol) ?? [];
+    arr.push(p);
+    bySymbol.set(p.symbol, arr);
+  }
+
+  const quotes: Record<string, import('./src/types/market.ts').TickUpdate> = {};
+
+  await Promise.all(
+    Array.from(bySymbol.entries())
+      .slice(0, 6)
+      .map(async ([sym, posList]) => {
+        try {
+          let chain: import('./src/types/market.ts').OptionChainResponse;
+          if (requestedMode === 'groww' || requestedMode === 'yahoo') {
+            chain = await fetchAlternateOptionChain(sym, requestedMode, '', 12, true);
+            if (/fallback|est/i.test(chain.sourceLabel || '')) {
+              return;
+            }
+          } else if (requestedMode === 'live' && session) {
+            chain = await fetchLiveOptionChain(
+              session.userId,
+              session.jKey,
+              sym,
+              '',
+              12,
+              streamManager,
+            );
+          } else {
+            chain = getSampleOptionChain(sym, '', 12);
+          }
+
+          const byKey = new Map<string, import('./src/types/market.ts').OptionLeg>();
+          const byTsym = new Map<string, import('./src/types/market.ts').OptionLeg>();
+          for (const row of chain.rows) {
+            if (row.CE && row.CE.lp > 0) {
+              byKey.set(`${row.CE.exch}|${row.CE.token}`, row.CE);
+              byTsym.set(row.CE.tsym, row.CE);
+            }
+            if (row.PE && row.PE.lp > 0) {
+              byKey.set(`${row.PE.exch}|${row.PE.token}`, row.PE);
+              byTsym.set(row.PE.tsym, row.PE);
+            }
+          }
+
+          for (const p of posList) {
+            const leg = byKey.get(p.key) ?? (p.tsym ? byTsym.get(p.tsym) : undefined);
+            if (leg && leg.lp > 0) {
+              quotes[p.key] = {
+                e: p.exch,
+                tk: p.token,
+                lp: leg.lp,
+                oi: leg.oi,
+                v: leg.vol,
+                pc: leg.chgPct,
+                bp1: leg.bid,
+                sp1: leg.ask,
+              };
+            }
+          }
+        } catch {
+          // Skip transient upstream fetch error on individual symbol
+        }
+      }),
+  );
+
+  res.json({ quotes, quotedAt: Date.now() });
+});
+
 app.get('/api/candles', async (req, res) => {
   const exchange = String(req.query['exchange'] || 'NSE').toUpperCase();
   const token = String(req.query['token'] || '26000');
@@ -1426,7 +1529,8 @@ async function startServer() {
           targets.set(activeKey, { mode: client.mode, symbol: client.symbol, expiry: client.expiry });
         }
         for (const ps of client.positionSymbols) {
-          if (ps === client.symbol) continue;
+          // Only skip if active poll already targets this symbol's default/near expiry
+          if (ps === client.symbol && !client.expiry) continue;
           const posKey = `${client.mode}|${ps}|`;
           if (!targets.has(posKey) && targets.size < 8) {
             targets.set(posKey, { mode: client.mode, symbol: ps, expiry: undefined });
@@ -1446,8 +1550,7 @@ async function startServer() {
             if (client.mode !== target.mode || client.ws.readyState !== WebSocket.OPEN) continue;
             const matchesActive =
               client.symbol === target.symbol && (client.expiry || '') === (target.expiry || '');
-            const matchesPosition =
-              !target.expiry && client.positionSymbols.includes(target.symbol);
+            const matchesPosition = client.positionSymbols.includes(target.symbol);
             if (matchesActive || matchesPosition) {
               client.ws.send(batchPayload);
             }

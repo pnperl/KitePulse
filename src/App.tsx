@@ -269,6 +269,7 @@ export default function App() {
       const { nextState, events } = processPaperTicks(prev, liveTicks);
       if (events.length > 0) {
         triggeredEvent = events[0];
+        paperAccountRef.current = nextState;
         return nextState;
       }
       return prev;
@@ -277,6 +278,74 @@ export default function App() {
       showPaperToast(triggeredEvent, 4500);
     }
   }, [liveTicks, showPaperToast]);
+
+  // Always-on 10s + tab-wake background quote monitor for all open positions (enforces SL/Target even across expiries/tabs)
+  const openPositionSignature = paperAccount.positions
+    .filter((p) => p.netQty !== 0)
+    .map((p) => p.key)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (!openPositionSignature) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollBracketQuotes = async () => {
+      if (cancelled || inFlight) return;
+      const openPositions = paperAccountRef.current.positions.filter((p) => p.netQty !== 0);
+      if (openPositions.length === 0) return;
+
+      inFlight = true;
+      try {
+        const resp = await fetch('/api/paper/check-brackets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            mode: dataModeRef.current,
+            positions: openPositions.map((p) => ({
+              key: p.key,
+              symbol: p.symbol,
+              exch: p.exch,
+              token: p.token,
+              tsym: p.tsym,
+            })),
+          }),
+        });
+        if (!resp.ok || cancelled) return;
+        const payload = (await resp.json()) as { quotes?: Record<string, TickUpdate> };
+        const quotes = payload.quotes;
+        if (!quotes || Object.keys(quotes).length === 0 || cancelled) return;
+
+        const merged = { ...liveTicksRef.current, ...quotes };
+        liveTicksRef.current = merged;
+        setLiveTicks((prev) => ({ ...prev, ...quotes }));
+      } catch {
+        // Ignore transient network hiccups; next 10s cycle retries automatically
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void pollBracketQuotes();
+    const timer = window.setInterval(() => {
+      void pollBracketQuotes();
+    }, 10_000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pollBracketQuotes();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [openPositionSignature]);
 
   const stopPopupPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -1115,7 +1184,7 @@ export default function App() {
             exitAt: number;
             exitPrice: number;
             exitSpot: number;
-            exitReason: 'Algo AI Exit' | 'Algo Time-Stop';
+            exitReason: 'Algo AI Exit' | 'Algo Time-Stop' | 'Stop-Loss Hit' | 'Target Hit';
             exitLogic: string;
             exitFactors: string[];
             netPnlRs: number;
@@ -1241,8 +1310,12 @@ export default function App() {
               };
               liveTicksRef.current = mergedTicks;
               setLiveTicks((prev) => ({ ...prev, [targetPos.key]: freshExitTick }));
-              const reason: 'Algo AI Exit' | 'Algo Time-Stop' =
-                data.exitTriggerType === 'Algo Time-Stop' ? 'Algo Time-Stop' : 'Algo AI Exit';
+              const reason: 'Algo AI Exit' | 'Algo Time-Stop' | 'Stop-Loss Hit' | 'Target Hit' =
+                data.exitTriggerType === 'Stop-Loss Hit' ||
+                data.exitTriggerType === 'Target Hit' ||
+                data.exitTriggerType === 'Algo Time-Stop'
+                  ? data.exitTriggerType
+                  : 'Algo AI Exit';
               const nextAcc = exitPaperPosition(
                 paperAccountRef.current,
                 targetPos,

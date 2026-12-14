@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { computeMaxPain } from '../src/lib/blackScholes.ts';
 import {
   INDEX_CONFIGS,
   type AiCandidateContract,
@@ -288,6 +289,7 @@ function pickOptimalCandidate(
   candidates: AiCandidateContract[],
   desiredOptt: 'CE' | 'PE' | null,
   spot: number,
+  preferItm = false,
 ): AiCandidateContract | null {
   const valid = candidates.filter((c) => c.ltp > 0 && Number.isFinite(c.strike));
   if (valid.length === 0) return null;
@@ -295,18 +297,20 @@ function pickOptimalCandidate(
   const pool = desiredOptt ? valid.filter((c) => c.optt === desiredOptt) : valid;
   const list = pool.length > 0 ? pool : valid;
 
-  // Prefer liquid ATM / slight-ITM strike (~0.48-0.58 abs delta or closest to spot)
+  // Normal DTE: prefer liquid ATM / slight-ITM (~0.52 delta)
+  // Low DTE (<= 1.5d): prefer 1-step ITM (~0.63 delta) for intrinsic cushion against theta crush & gamma whipsaws
+  const targetDelta = preferItm ? 0.63 : 0.52;
   let best = list[0];
   let bestScore = -Infinity;
   for (const c of list) {
     const absDelta = typeof c.delta === 'number' ? Math.abs(c.delta) : null;
     const distPct = spot > 0 ? Math.abs(c.strike - spot) / spot : 0;
-    const isSlightItm =
+    const isItm =
       (c.optt === 'CE' && c.strike <= spot) || (c.optt === 'PE' && c.strike >= spot);
     const deltaScore =
-      absDelta !== null ? 1 - Math.abs(absDelta - 0.52) * 1.8 : 1 - distPct * 18;
+      absDelta !== null ? 1 - Math.abs(absDelta - targetDelta) * 1.9 : 1 - distPct * 18;
     const liqScore = Math.min(0.45, Math.log10(Math.max(10, c.oi + 1)) * 0.08);
-    const itmBonus = isSlightItm && distPct <= 0.025 ? 0.12 : 0;
+    const itmBonus = isItm && distPct <= 0.025 ? (preferItm ? 0.35 : 0.12) : preferItm ? -0.3 : 0;
     const score = deltaScore + liqScore + itmBonus;
     if (score > bestScore) {
       bestScore = score;
@@ -1238,10 +1242,36 @@ async function computeAlgoCycle(
   const anomalies = (ctx.recentAnomalies ?? []).slice(0, 6);
   const symbolOpenPositions = req.openPositions.filter((p) => p.symbol === req.symbol);
 
+  const dteDays = Number.isFinite(ctx.chain.dteDays) ? ctx.chain.dteDays : 3;
+  const isLowDte = dteDays <= 1.5;
+  const isNearExpiry = dteDays > 1.5 && dteDays <= 3;
+  const dteRegime: 'EXPIRY_GAMMA' | 'NEAR_EXPIRY' | 'STANDARD' = isLowDte
+    ? 'EXPIRY_GAMMA'
+    : isNearExpiry
+      ? 'NEAR_EXPIRY'
+      : 'STANDARD';
+  const effectiveMaxHoldMinutes = isLowDte
+    ? Math.min(req.config.maxHoldMinutes, 30)
+    : req.config.maxHoldMinutes;
+  const effectiveSlCap = isLowDte
+    ? Math.min(req.config.maxSlPct, 10)
+    : req.config.maxSlPct;
+  const maxPainStrike =
+    computeMaxPain(ctx.chain.rows).maxPainStrike ?? trend?.maxPain ?? null;
+
   // Build deterministic live condition checks shown transparently in the audit log
   const tfList = sr?.timeframeSummaries ?? [];
   const bullTfs = tfList.filter((t) => t.trend === 'Uptrend').length;
   const bearTfs = tfList.filter((t) => t.trend === 'Downtrend').length;
+  const emaSpreadPct = trend?.ema9VsEma21Pct ?? null;
+  const emaBiasTxt =
+    emaSpreadPct !== null
+      ? emaSpreadPct > 0.03
+        ? `EMA9>EMA21 (+${emaSpreadPct.toFixed(2)}%)`
+        : emaSpreadPct < -0.03
+          ? `EMA9<EMA21 (${emaSpreadPct.toFixed(2)}%)`
+          : 'EMA Flat'
+      : null;
 
   const conditionsChecked: AlgoConditionCheck[] = [
     {
@@ -1253,7 +1283,7 @@ async function computeAlgoCycle(
           : 'WARN',
       detail:
         trend?.spotChange3hPct !== null && trend?.spotChange3hPct !== undefined
-          ? `3h move ${trend.spotChange3hPct >= 0 ? '+' : ''}${trend.spotChange3hPct.toFixed(2)}%, RSI ${trend.rsi14 ?? '--'}`
+          ? `3h ${trend.spotChange3hPct >= 0 ? '+' : ''}${trend.spotChange3hPct.toFixed(2)}%${emaBiasTxt ? ` · ${emaBiasTxt}` : ''} · RSI ${trend.rsi14 ?? '--'}`
           : `Live spot ₹${spot.toLocaleString('en-IN')}`,
     },
     {
@@ -1272,33 +1302,94 @@ async function computeAlgoCycle(
         (tfList.length > 0 ? `MTF ${bullTfs} Up / ${bearTfs} Down across ${tfList.length} TFs` : 'No MTF trap detected'),
     },
     {
-      name: 'PCR & OI Flow',
-      value: `PCR ${ctx.pcr.toFixed(2)} · ${ctx.marketBias}`,
+      name: 'PCR, OI & Max Pain',
+      value: `PCR ${ctx.pcr.toFixed(2)} · ${ctx.marketBias}${maxPainStrike !== null && maxPainStrike > 0 ? ` · MP ${maxPainStrike}` : ''}`,
       status: ctx.marketBias === 'Neutral-Range' ? 'WARN' : 'PASS',
-      detail: `Net PE-CE OI Chg: ${ctx.netPutCallOiChg >= 0 ? '+' : ''}${Math.round(ctx.netPutCallOiChg).toLocaleString('en-IN')}`,
+      detail: `Net PE-CE OI Chg: ${ctx.netPutCallOiChg >= 0 ? '+' : ''}${Math.round(ctx.netPutCallOiChg).toLocaleString('en-IN')} · ${dteDays.toFixed(1)} DTE (${dteRegime})`,
     },
     {
       name: 'Position & Risk Gate',
-      value: `${req.totalOpenPositions}/${req.config.maxOpenPositions} Open · SL≤${req.config.maxSlPct}%`,
+      value: `${req.totalOpenPositions}/${req.config.maxOpenPositions} Open · SL≤${effectiveSlCap}%`,
       status:
-        symbolOpenPositions.some((p) => p.heldMinutes >= req.config.maxHoldMinutes)
+        symbolOpenPositions.some((p) => p.heldMinutes >= effectiveMaxHoldMinutes)
           ? 'FAIL'
           : req.totalOpenPositions >= req.config.maxOpenPositions && symbolOpenPositions.length === 0
             ? 'WARN'
             : 'PASS',
-      detail: `Avail Margin ₹${Math.round(req.availableMargin).toLocaleString('en-IN')} · Min Conf ${req.config.minConfidencePct}%`,
+      detail: `Avail Margin ₹${Math.round(req.availableMargin).toLocaleString('en-IN')} · Min Conf ${req.config.minConfidencePct}% · Hold≤${effectiveMaxHoldMinutes}m`,
     },
   ];
 
-  // Hard deterministic Time-Stop check before calling AI (still calls AI if no time-stop, or immediately enforces exit)
+  // 1. Hard deterministic Stop-Loss / Target breach check before calling AI (safety net if browser ticks missed)
+  const bracketBreachedPos = symbolOpenPositions.find((p) => {
+    if (!req.config.allowAutoExit || p.liveLtp <= 0) return false;
+    const isLong = p.side === 'BUY';
+    const hitTarget =
+      p.target !== undefined && p.target > 0 && (isLong ? p.liveLtp >= p.target : p.liveLtp <= p.target);
+    const hitSlPrice =
+      p.stopLoss !== undefined && p.stopLoss > 0 && (isLong ? p.liveLtp <= p.stopLoss : p.liveLtp >= p.stopLoss);
+    const hitMaxSlPct = p.unrealizedPnlPct <= -req.config.maxSlPct;
+    return hitTarget || hitSlPrice || hitMaxSlPct;
+  });
+
+  if (bracketBreachedPos) {
+    const isLong = bracketBreachedPos.side === 'BUY';
+    const hitTarget =
+      bracketBreachedPos.target !== undefined &&
+      bracketBreachedPos.target > 0 &&
+      (isLong ? bracketBreachedPos.liveLtp >= bracketBreachedPos.target : bracketBreachedPos.liveLtp <= bracketBreachedPos.target);
+    const triggerType: 'Target Hit' | 'Stop-Loss Hit' = hitTarget ? 'Target Hit' : 'Stop-Loss Hit';
+    const exitReasonText = hitTarget
+      ? `Hard Target reached: ${bracketBreachedPos.tsym} live LTP ₹${bracketBreachedPos.liveLtp.toFixed(2)} hit target ₹${bracketBreachedPos.target?.toFixed(2)} (${bracketBreachedPos.unrealizedPnlPct >= 0 ? '+' : ''}${bracketBreachedPos.unrealizedPnlPct.toFixed(1)}%) — locking profit immediately.`
+      : `Hard Stop-Loss breached: ${bracketBreachedPos.tsym} live LTP ₹${bracketBreachedPos.liveLtp.toFixed(2)} crossed SL ${bracketBreachedPos.stopLoss ? `₹${bracketBreachedPos.stopLoss.toFixed(2)}` : `-${req.config.maxSlPct}%`} (${bracketBreachedPos.unrealizedPnlPct.toFixed(1)}%) — exiting immediately to cap drawdown.`;
+    return {
+      symbol: req.symbol,
+      evaluatedAt: Date.now(),
+      spot,
+      spotDayPct,
+      pcr: ctx.pcr,
+      marketDirection:
+        ctx.marketBias === 'Bullish' ? 'BULL' : ctx.marketBias === 'Bearish' ? 'BEAR' : 'NEUTRAL',
+      confidencePct: 90,
+      marketSummary: `${cfg.label} hard ${triggerType} enforced for ${bracketBreachedPos.tsym} @ ₹${bracketBreachedPos.liveLtp.toFixed(2)}.`,
+      decision: 'EXIT_POSITION',
+      selectedExch: bracketBreachedPos.exch,
+      selectedToken: bracketBreachedPos.token,
+      selectedTsym: bracketBreachedPos.tsym,
+      selectedStrike: bracketBreachedPos.strike ?? null,
+      selectedOptt: bracketBreachedPos.optt ?? null,
+      selectedLtp: bracketBreachedPos.liveLtp,
+      lotSize: ctx.chain.lotSize ?? cfg.lotSize,
+      expiryLabel: ctx.chain.expiryLabel,
+      slPct: effectiveSlCap,
+      targetPct: req.config.targetPct,
+      slPrice: bracketBreachedPos.stopLoss ?? null,
+      targetPrice: bracketBreachedPos.target ?? null,
+      exitPositionKey: bracketBreachedPos.key,
+      exitTriggerType: triggerType,
+      entryLogic: bracketBreachedPos.entryLogic || 'Existing open position managed by deterministic bracket guard.',
+      entryFactors: [],
+      exitLogic: exitReasonText,
+      exitFactors: [
+        `Live LTP ₹${bracketBreachedPos.liveLtp.toFixed(2)} vs Entry ₹${bracketBreachedPos.avgPrice.toFixed(2)} (${bracketBreachedPos.unrealizedPnlPct >= 0 ? '+' : ''}${bracketBreachedPos.unrealizedPnlPct.toFixed(1)}%)`,
+        hitTarget
+          ? `Planned Target ₹${bracketBreachedPos.target?.toFixed(2)} achieved`
+          : `Planned SL ${bracketBreachedPos.stopLoss ? `₹${bracketBreachedPos.stopLoss.toFixed(2)}` : `-${req.config.maxSlPct}%`} breached`,
+      ],
+      conditionsChecked,
+      guardrailNotes: [`Server-side deterministic ${triggerType} enforced immediately.`],
+    };
+  }
+
+  // 2. Hard deterministic Time-Stop check before calling AI (adapts to 30m cap on <=1.5 DTE expiry sessions)
   const stalePos = symbolOpenPositions.find(
     (p) =>
       req.config.allowAutoExit &&
-      p.heldMinutes >= req.config.maxHoldMinutes &&
+      p.heldMinutes >= effectiveMaxHoldMinutes &&
       p.unrealizedPnlPct <= 5,
   );
   if (stalePos) {
-    const exitReasonText = `Time-stop triggered: ${stalePos.tsym} held ${stalePos.heldMinutes}m (cap ${req.config.maxHoldMinutes}m) at ${stalePos.unrealizedPnlPct >= 0 ? '+' : ''}${stalePos.unrealizedPnlPct.toFixed(1)}% P&L — exiting automatically to prevent theta decay bleed.`;
+    const exitReasonText = `Time-stop triggered: ${stalePos.tsym} held ${stalePos.heldMinutes}m (cap ${effectiveMaxHoldMinutes}m${isLowDte ? ' low-DTE scalp cap' : ''}) at ${stalePos.unrealizedPnlPct >= 0 ? '+' : ''}${stalePos.unrealizedPnlPct.toFixed(1)}% P&L — exiting automatically to prevent theta decay bleed.`;
     return {
       symbol: req.symbol,
       evaluatedAt: Date.now(),
@@ -1318,7 +1409,7 @@ async function computeAlgoCycle(
       selectedLtp: stalePos.liveLtp,
       lotSize: ctx.chain.lotSize ?? cfg.lotSize,
       expiryLabel: ctx.chain.expiryLabel,
-      slPct: req.config.maxSlPct,
+      slPct: effectiveSlCap,
       targetPct: req.config.targetPct,
       slPrice: stalePos.stopLoss ?? null,
       targetPrice: stalePos.target ?? null,
@@ -1328,7 +1419,7 @@ async function computeAlgoCycle(
       entryFactors: [],
       exitLogic: exitReasonText,
       exitFactors: [
-        `Elapsed hold time ${stalePos.heldMinutes}m >= max hold limit ${req.config.maxHoldMinutes}m`,
+        `Elapsed hold time ${stalePos.heldMinutes}m >= max hold limit ${effectiveMaxHoldMinutes}m`,
         `Unrealized P&L ${stalePos.unrealizedPnlPct >= 0 ? '+' : ''}${stalePos.unrealizedPnlPct.toFixed(1)}% stalled without momentum follow-through`,
       ],
       conditionsChecked,
@@ -1339,16 +1430,24 @@ async function computeAlgoCycle(
   const hasOpenOnSymbol = symbolOpenPositions.length > 0;
   const slotsAvailable = req.totalOpenPositions < req.config.maxOpenPositions;
 
+  const dteGuidance = isLowDte
+    ? `LOW-DTE ADAPTIVE EXECUTION (${dteDays.toFixed(1)} DTE — EXPIRY GAMMA SESSION): Do NOT skip valid aligned setups solely because DTE is low; instead, adapt the trade structure: pick a 1-step ITM higher-delta strike (0.58-0.70 abs delta, NEVER OTM), use a tight scalp SL (8-${effectiveSlCap}%), realistic quick scalp Target (15-22%), and plan a fast <=30m hold to avoid expiry theta crush.`
+    : isNearExpiry
+      ? `NEAR-EXPIRY EXECUTION (${dteDays.toFixed(1)} DTE): Prefer ATM or 1-step ITM strikes (0.50-0.62 delta) and avoid chasing overextended moves against Max Pain.`
+      : `STANDARD DTE EXECUTION (${dteDays.toFixed(1)} DTE): Pick liquid ATM or slight-ITM strikes (~0.50-0.58 delta) with clean R:R >= 1.5.`;
+
   const systemInstruction = `You are an autonomous, disciplined Indian ${isMcx ? 'MCX Commodity' : 'NSE/BSE Index'} F&O Algo Trader executing on a simulated paper trading desk every ${req.config.intervalMinutes} minutes.
-Evaluate live market conditions, multi-timeframe verified S&R, PCR/OI flow, and any currently open positions, then decide ONE action:
+Evaluate live intraday price trend (EMA9 vs EMA21, 3h momentum, RSI), multi-timeframe verified S&R, PCR/OI flow, Max Pain, DTE, and any currently open positions, then decide ONE action:
 - If there is an OPEN position on ${req.symbol}: choose ONLY between "EXIT_POSITION" (if trend reversed, S&R invalidated, thesis broke, or profit protection warranted) OR "HOLD_POSITION" (if thesis, trend, and S&R remain intact). Set exitPositionKey to the exact open position key when exiting.
-- If there is NO open position on ${req.symbol}: choose between "ENTER_BUY_CE" (strong bullish alignment), "ENTER_BUY_PE" (strong bearish alignment), OR "WAIT" (mixed/choppy/low conviction/pressing directly into strong S&R wall).
+- If there is NO open position on ${req.symbol}: choose between "ENTER_BUY_CE" (bullish trend + OI alignment), "ENTER_BUY_PE" (bearish trend + OI alignment), OR "WAIT" (counter-trend, choppy, or pressing directly into a strong S&R wall).
 STRICT RULES:
-1. NEVER pick ENTER_BUY_CE when marketDirection is BEAR or NEUTRAL; NEVER pick ENTER_BUY_PE when marketDirection is BULL or NEUTRAL.
-2. Only choose ENTER_BUY_CE or ENTER_BUY_PE if confidencePct >= ${req.config.minConfidencePct} and there is clear room to the next verified MTF S&R level.
-3. Keep slPct strictly between 8 and ${req.config.maxSlPct}, and targetPct between 15 and ${Math.max(req.config.targetPct, 35)} (R:R >= 1.5).
-4. Always provide crystal-clear, auditable entryLogic (1-2 sentences + 2-3 bullet entryFactors) AND exitLogic (1-2 sentences + 2-3 bullet exitFactors describing either why we are exiting NOW, or the exact invalidation/profit exit plan for the entered/held position).
-5. Output valid JSON strictly matching the schema.`;
+1. MANDATORY TREND ALIGNMENT: NEVER pick ENTER_BUY_PE during an intraday Uptrend or when EMA9 > EMA21 on sideways tape (do NOT short solely on static low PCR when spot is holding bids or below Max Pain). NEVER pick ENTER_BUY_CE during an intraday Downtrend or when EMA9 < EMA21 on sideways tape.
+2. NEVER pick ENTER_BUY_CE when marketDirection is BEAR or NEUTRAL; NEVER pick ENTER_BUY_PE when marketDirection is BULL or NEUTRAL.
+3. Only choose ENTER_BUY_CE or ENTER_BUY_PE if confidencePct >= ${req.config.minConfidencePct} and there is clear room to the next verified MTF S&R level.
+4. ${dteGuidance}
+5. Keep slPct strictly between 8 and ${effectiveSlCap}, and targetPct between 15 and ${isLowDte ? 22 : Math.max(req.config.targetPct, 35)} (R:R >= 1.5).
+6. Always provide crystal-clear, auditable entryLogic (1-2 sentences + 2-3 bullet entryFactors) AND exitLogic (1-2 sentences + 2-3 bullet exitFactors describing either why we are exiting NOW, or the exact invalidation/profit exit plan for the entered/held position).
+7. Output valid JSON strictly matching the schema.`;
 
   const userPrompt = JSON.stringify({
     symbol: req.symbol,
@@ -1356,6 +1455,9 @@ STRICT RULES:
     cadenceMinutes: req.config.intervalMinutes,
     spot,
     spotDayPct,
+    dteDays,
+    dteRegime,
+    maxPainStrike: maxPainStrike !== null && maxPainStrike > 0 ? maxPainStrike : null,
     pcr: ctx.pcr,
     marketBias: ctx.marketBias,
     netPutCallOiChg: ctx.netPutCallOiChg,
@@ -1550,6 +1652,62 @@ STRICT RULES:
         );
       } else if (
         decision === 'ENTER_BUY_CE' &&
+        trend?.intradayTrend === 'Downtrend'
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: blocked CE buy against intraday Downtrend${trend.spotChange3hPct !== null ? ` (3h ${trend.spotChange3hPct.toFixed(2)}%)` : ''}.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_PE' &&
+        trend?.intradayTrend === 'Uptrend'
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: blocked PE buy against intraday Uptrend${trend.spotChange3hPct !== null ? ` (3h +${trend.spotChange3hPct.toFixed(2)}%)` : ''}.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_CE' &&
+        trend?.intradayTrend === 'Sideways' &&
+        emaSpreadPct !== null &&
+        emaSpreadPct < -0.03
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: blocked CE buy while EMA9 < EMA21 (${emaSpreadPct.toFixed(2)}%) on sideways tape.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_PE' &&
+        trend?.intradayTrend === 'Sideways' &&
+        emaSpreadPct !== null &&
+        emaSpreadPct > 0.03
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: blocked PE buy while EMA9 > EMA21 (+${emaSpreadPct.toFixed(2)}%) on sideways tape.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_CE' &&
+        trend?.rsi14 !== null &&
+        trend?.rsi14 !== undefined &&
+        trend.rsi14 >= 72
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: 15m RSI overbought (${trend.rsi14}) — avoiding pullback trap on CE entry.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_PE' &&
+        trend?.rsi14 !== null &&
+        trend?.rsi14 !== undefined &&
+        trend.rsi14 <= 28
+      ) {
+        decision = 'WAIT';
+        guardrailNotes.push(
+          `Trend alignment gate: 15m RSI oversold (${trend.rsi14}) — avoiding short-covering bounce on PE entry.`,
+        );
+      } else if (
+        decision === 'ENTER_BUY_CE' &&
         sr?.nearestResistance &&
         sr.nearestResistance.tier === 'Strong' &&
         sr.nearestResistance.distancePct <= 0.4
@@ -1572,10 +1730,13 @@ STRICT RULES:
     }
   }
 
-  const slPct = Math.max(8, Math.min(req.config.maxSlPct, Math.round(Number(parsed.slPct) || req.config.maxSlPct)));
+  const slPct = Math.max(8, Math.min(effectiveSlCap, Math.round(Number(parsed.slPct) || effectiveSlCap)));
+  const maxAllowedTarget = isLowDte
+    ? Math.min(Math.max(req.config.targetPct, 16), 22)
+    : Math.max(req.config.targetPct, 40);
   const targetPct = Math.max(
     Math.round(slPct * 1.5),
-    Math.min(Math.max(req.config.targetPct, 40), Math.round(Number(parsed.targetPct) || req.config.targetPct)),
+    Math.min(maxAllowedTarget, Math.round(Number(parsed.targetPct) || (isLowDte ? 18 : req.config.targetPct))),
   );
 
   let selectedContract: AiCandidateContract | null = null;
@@ -1592,7 +1753,22 @@ STRICT RULES:
           Math.abs(cur.strike - aiStrike) < Math.abs(best.strike - aiStrike) ? cur : best,
         );
     } else {
-      selectedContract = pickOptimalCandidate(ctx.candidates, desiredOptt, spot);
+      selectedContract = pickOptimalCandidate(ctx.candidates, desiredOptt, spot, isLowDte);
+    }
+    // On low-DTE expiry sessions (<=1.5d), automatically adapt OTM picks to 1-step ITM for intrinsic cushion
+    if (selectedContract && isLowDte) {
+      const isOtm =
+        (desiredOptt === 'CE' && selectedContract.strike > spot) ||
+        (desiredOptt === 'PE' && selectedContract.strike < spot);
+      if (isOtm) {
+        const itmCandidate = pickOptimalCandidate(ctx.candidates, desiredOptt, spot, true);
+        if (itmCandidate) {
+          selectedContract = itmCandidate;
+        }
+      }
+      guardrailNotes.push(
+        `Low-DTE adaptive mode (${dteDays.toFixed(1)}d): ITM/high-delta strike (${selectedContract.strike} ${desiredOptt}), tight -${slPct}% SL, brisk +${targetPct}% scalp target & ${effectiveMaxHoldMinutes}m time-stop.`,
+      );
     }
     if (!selectedContract) {
       decision = 'WAIT';

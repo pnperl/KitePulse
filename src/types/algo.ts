@@ -91,7 +91,7 @@ export interface AlgoEvaluationResponse {
   slPrice: number | null;
   targetPrice: number | null;
   exitPositionKey: string | null;
-  exitTriggerType?: 'Algo AI Exit' | 'Algo Time-Stop' | null;
+  exitTriggerType?: 'Algo AI Exit' | 'Algo Time-Stop' | 'Stop-Loss Hit' | 'Target Hit' | null;
   entryLogic: string;
   entryFactors: string[];
   exitLogic: string;
