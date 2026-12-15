@@ -1,18 +1,28 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
+  Bell,
+  BellOff,
   ChevronDown,
   ChevronRight,
   Download,
+  Info,
   Loader2,
   Pause,
   Play,
   RefreshCw,
   Trash2,
+  Volume2,
 } from 'lucide-react';
-import { ALGO_INTERVAL_PRESETS, buildAlgoTradesCsv } from '../lib/algoTrader.ts';
+import { ALGO_CHIME_PRESETS, playAlgoTradeChime } from '../lib/alerts.ts';
+import {
+  ALGO_INTERVAL_PRESETS,
+  buildAlgoScanLogsCsv,
+  buildAlgoTradesCsv,
+} from '../lib/algoTrader.ts';
 import { formatPrice } from '../lib/formatters.ts';
 import type {
   AlgoConfig,
+  AlgoCycleLog,
   AlgoEngineState,
   AlgoTradeRecord,
 } from '../types/algo.ts';
@@ -34,6 +44,8 @@ interface AlgoTraderViewProps {
   lastError: string | null;
   liveTicks: Record<string, TickUpdate>;
   openPaperPositions: PaperPosition[];
+  notificationPermission: NotificationPermission | 'unsupported';
+  onToggleAlgoBrowserAlerts: () => void;
   onUpdateConfig: (patch: Partial<AlgoConfig>) => void;
   onToggleEnabled: () => void;
   onRunCycleNow: () => void;
@@ -69,6 +81,378 @@ function formatCountdown(targetTs: number | null, nowMs: number): string {
   return `${secs}s`;
 }
 
+function formatShortTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function getDirectionTooltipInfo(log: AlgoCycleLog): {
+  isRiskExit: boolean;
+  riskExitLabel: string | null;
+  tooltipText: string;
+} {
+  const inferredRiskLabel =
+    log.exitTriggerType === 'Algo Time-Stop' ||
+    log.exitTriggerType === 'Stop-Loss Hit' ||
+    log.exitTriggerType === 'Target Hit'
+      ? log.exitTriggerType
+      : /Algo Time-Stop/i.test(log.actionTaken)
+        ? 'Algo Time-Stop'
+        : /Stop-Loss Hit/i.test(log.actionTaken)
+          ? 'Stop-Loss Hit'
+          : /Target Hit/i.test(log.actionTaken)
+            ? 'Target Hit'
+            : null;
+
+  const isRiskExit = Boolean(inferredRiskLabel);
+
+  if (log.directionNote && log.directionNote.trim().length > 0) {
+    return {
+      isRiskExit,
+      riskExitLabel: inferredRiskLabel,
+      tooltipText: log.directionNote.trim(),
+    };
+  }
+
+  // Plain-English fallback for older stored logs created before directionNote was added
+  const trendCheck = log.conditionsChecked.find((c) => /Spot & 3h Trend/i.test(c.name));
+  const trendText = trendCheck ? `${trendCheck.value}` : `PCR ${log.pcr.toFixed(2)}`;
+  const baseRead = `Script bias reads ${log.marketDirection} (${log.confidencePct}%) using live trend (${trendText}), EMA, intraday OI flow, and PCR ${log.pcr.toFixed(2)}.`;
+  const tooltipText = isRiskExit
+    ? `Risk-rule exit (${inferredRiskLabel}) is for trade protection only — it does not decide script direction. ${baseRead}`
+    : baseRead;
+
+  return {
+    isRiskExit,
+    riskExitLabel: inferredRiskLabel,
+    tooltipText,
+  };
+}
+
+function HoverTooltip({
+  text,
+  placement = 'below',
+  children,
+}: {
+  text: string;
+  placement?: 'below' | 'right';
+  children: ReactNode;
+}) {
+  const posClasses =
+    placement === 'right'
+      ? 'left-full top-1/2 -translate-y-1/2 ml-2'
+      : 'left-0 top-full mt-1.5';
+
+  return (
+    <span
+      aria-label={text}
+      className="relative group/tip inline-flex items-center gap-1 cursor-help"
+    >
+      {children}
+      <span
+        role="tooltip"
+        className={`pointer-events-none opacity-0 invisible group-hover/tip:opacity-100 group-hover/tip:visible transition-opacity duration-150 absolute z-50 ${posClasses} w-72 max-w-[80vw] rounded-md border border-slate-700 bg-slate-900/95 px-2.5 py-2 text-[11px] font-sans font-normal leading-snug text-slate-100 shadow-lg text-left whitespace-normal`}
+      >
+        {text}
+      </span>
+    </span>
+  );
+}
+
+function WatchlistMiniTrendCard({
+  sym,
+  logs,
+  liveSpot,
+}: {
+  sym: IndexSymbol;
+  logs: AlgoCycleLog[];
+  liveSpot?: number;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const cfg = INDEX_CONFIGS[sym];
+
+  // Chronological oldest -> newest (up to last 20 valid scans)
+  const points = useMemo(
+    () =>
+      logs
+        .filter((l) => l.symbol === sym && l.spot > 0 && !l.error)
+        .slice(0, 20)
+        .reverse(),
+    [logs, sym],
+  );
+
+  const latest = points.length > 0 ? points[points.length - 1] : null;
+  const prev = points.length >= 2 ? points[points.length - 2] : null;
+  const activePoint =
+    hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : latest;
+
+  const displaySpot =
+    hoverIdx !== null && activePoint
+      ? activePoint.spot
+      : liveSpot && liveSpot > 0
+        ? liveSpot
+        : latest?.spot ?? 0;
+
+  const signalFlipped = Boolean(prev && latest && prev.marketDirection !== latest.marketDirection);
+  const confDelta = prev && latest ? latest.confidencePct - prev.confidencePct : 0;
+  const spotDelta = prev && latest ? latest.spot - prev.spot : 0;
+  const spotDeltaPct = prev && latest && prev.spot > 0 ? (spotDelta / prev.spot) * 100 : 0;
+  const notableMove =
+    signalFlipped || Math.abs(confDelta) >= 5 || Math.abs(spotDeltaPct) >= 0.25;
+
+  const dirColor = (dir?: 'BULL' | 'BEAR' | 'NEUTRAL') =>
+    dir === 'BULL'
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : dir === 'BEAR'
+        ? 'text-rose-600 dark:text-rose-400'
+        : 'text-amber-600 dark:text-amber-400';
+
+  const dirStroke = (dir: 'BULL' | 'BEAR' | 'NEUTRAL') =>
+    dir === 'BULL' ? '#16a34a' : dir === 'BEAR' ? '#dc2626' : '#d97706';
+
+  const formatSignedSignal = (dir: 'BULL' | 'BEAR' | 'NEUTRAL', conf: number) =>
+    dir === 'BULL' ? `BULL +${conf}%` : dir === 'BEAR' ? `BEAR -${conf}%` : `NEUTRAL ${conf}%`;
+
+  // Compute SVG geometry (260x76: top 6..44 = spot curve, bottom 52..70 = signal confidence bars)
+  const chartGeom = useMemo(() => {
+    if (points.length === 0) return null;
+    const w = 260;
+    const padX = 8;
+    const spots = points.map((p) => p.spot);
+    const minS = Math.min(...spots);
+    const maxS = Math.max(...spots);
+    const rangeS = Math.max(maxS - minS, Math.max(1, minS * 0.0005));
+
+    const coords = points.map((p, idx) => {
+      const x =
+        points.length === 1
+          ? w / 2
+          : padX + (idx / (points.length - 1)) * (w - padX * 2);
+      const normY = (p.spot - minS) / rangeS;
+      const y = 42 - normY * 34; // 8..42
+      const barH = Math.max(4, Math.round((Math.min(100, Math.max(10, p.confidencePct)) / 100) * 18));
+      return { x, y, barH, point: p };
+    });
+
+    const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    const areaPath =
+      coords.length > 1
+        ? `${linePath} L${coords[coords.length - 1].x.toFixed(1)},45 L${coords[0].x.toFixed(1)},45 Z`
+        : '';
+
+    return { coords, linePath, areaPath, minS, maxS };
+  }, [points]);
+
+  return (
+    <div
+      className={`rounded-lg border p-3 transition-colors ${
+        signalFlipped
+          ? 'border-amber-400/80 dark:border-amber-500/70 bg-amber-50/35 dark:bg-amber-950/15'
+          : notableMove
+            ? 'border-sky-300/80 dark:border-sky-700/70 bg-white dark:bg-[#0F1520]'
+            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1520]'
+      }`}
+    >
+      {/* Top Row: Symbol, Current Signal +%, and Spot Price */}
+      <div className="flex items-baseline justify-between gap-2">
+        <div className="flex items-baseline gap-2 min-w-0">
+          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+            {cfg.shortLabel || sym}
+          </span>
+          {activePoint ? (
+            (() => {
+              const info = getDirectionTooltipInfo(activePoint);
+              return (
+                <HoverTooltip text={info.tooltipText}>
+                  <span
+                    className={`font-mono tabular-nums text-xs font-bold whitespace-nowrap border-b border-dotted border-current/40 ${dirColor(activePoint.marketDirection)}`}
+                  >
+                    {formatSignedSignal(activePoint.marketDirection, activePoint.confidencePct)}
+                  </span>
+                  {info.isRiskExit && (
+                    <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">
+                      · Risk Exit
+                    </span>
+                  )}
+                </HoverTooltip>
+              );
+            })()
+          ) : (
+            <span className="text-[11px] text-slate-400">Awaiting scan</span>
+          )}
+        </div>
+
+        <div className="font-mono tabular-nums text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+          {displaySpot > 0 ? `₹${formatPrice(displaySpot)}` : '--'}
+          {activePoint?.spotDayPct !== undefined && (
+            <span
+              className={`ml-1.5 text-[11px] font-medium ${
+                activePoint.spotDayPct >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {activePoint.spotDayPct >= 0 ? '+' : ''}
+              {activePoint.spotDayPct.toFixed(2)}%
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Change Highlight Row (compares latest scan vs previous scan) */}
+      <div className="mt-1 min-h-[16px] flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums">
+        {prev && latest ? (
+          <>
+            <span
+              className={
+                signalFlipped
+                  ? 'font-sans font-semibold text-amber-700 dark:text-amber-300'
+                  : confDelta !== 0
+                    ? confDelta > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-500 dark:text-slate-400'
+              }
+            >
+              {signalFlipped
+                ? `Signal changed: ${prev.marketDirection} → ${latest.marketDirection}`
+                : confDelta !== 0
+                  ? `Signal ${confDelta > 0 ? '+' : ''}${confDelta}% vs prev`
+                  : `Signal steady (${latest.marketDirection})`}
+            </span>
+            <span
+              className={
+                Math.abs(spotDeltaPct) >= 0.01
+                  ? spotDelta >= 0
+                    ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                    : 'font-semibold text-rose-600 dark:text-rose-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }
+            >
+              {spotDelta >= 0 ? '+' : ''}₹{Math.abs(spotDelta).toFixed(1)} ({spotDeltaPct >= 0 ? '+' : ''}
+              {spotDeltaPct.toFixed(2)}%)
+            </span>
+          </>
+        ) : latest ? (
+          <span className="font-sans text-slate-500 dark:text-slate-400">
+            1 scan logged · next scan highlights changes
+          </span>
+        ) : (
+          <span className="font-sans text-slate-400 dark:text-slate-500">
+            Run Scan Now to start plotting signal &amp; spot trend
+          </span>
+        )}
+      </div>
+
+      {/* Mini Dual-Track SVG Trend (Spot Line + Signal Direction/Confidence Bars) */}
+      <div className="mt-2">
+        {chartGeom ? (
+          <svg
+            viewBox="0 0 260 74"
+            className="w-full h-[74px] overflow-visible select-none"
+            role="img"
+            aria-label={`${cfg.shortLabel || sym} spot and signal trend across ${points.length} scans`}
+            onMouseLeave={() => setHoverIdx(null)}
+          >
+            {/* Subtle separator between spot line and signal bar strip */}
+            <line
+              x1="4"
+              y1="47"
+              x2="256"
+              y2="47"
+              stroke="currentColor"
+              className="text-slate-200 dark:text-slate-800"
+              strokeWidth="1"
+            />
+            {chartGeom.areaPath && (
+              <path d={chartGeom.areaPath} fill="#0ea5e9" fillOpacity="0.10" />
+            )}
+            {chartGeom.coords.length > 1 && (
+              <path
+                d={chartGeom.linePath}
+                fill="none"
+                stroke="#0284c7"
+                strokeWidth="1.6"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            )}
+
+            {chartGeom.coords.map((c, idx) => {
+              const color = dirStroke(c.point.marketDirection);
+              const isLatest = idx === chartGeom.coords.length - 1;
+              const isHovered = hoverIdx === idx;
+              const barW = Math.max(4, Math.min(10, Math.floor(200 / Math.max(4, chartGeom.coords.length)) - 2));
+              return (
+                <g
+                  key={c.point.id}
+                  onMouseEnter={() => setHoverIdx(idx)}
+                  className="cursor-pointer"
+                >
+                  {/* Invisible wider hover hit column */}
+                  <rect
+                    x={c.x - Math.max(6, barW)}
+                    y={0}
+                    width={Math.max(12, barW * 2)}
+                    height={74}
+                    fill="transparent"
+                  />
+                  {/* Spot point dot colored by BULL / BEAR / NEUTRAL */}
+                  <circle
+                    cx={c.x}
+                    cy={c.y}
+                    r={isHovered ? 4 : isLatest ? 3.2 : 2.3}
+                    fill={color}
+                    stroke={isLatest && signalFlipped ? '#f59e0b' : 'none'}
+                    strokeWidth={isLatest && signalFlipped ? 2 : 0}
+                  />
+                  {/* Signal confidence bar along bottom strip */}
+                  <rect
+                    x={c.x - barW / 2}
+                    y={70 - c.barH}
+                    width={barW}
+                    height={c.barH}
+                    rx={1.5}
+                    fill={color}
+                    fillOpacity={isHovered || isLatest ? 0.95 : 0.6}
+                  />
+                </g>
+              );
+            })}
+          </svg>
+        ) : (
+          <div className="h-[74px] rounded border border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-center text-[11px] text-slate-400 dark:text-slate-500">
+            No scan points yet
+          </div>
+        )}
+      </div>
+
+      {/* Compact Footer Axis / Hover Readout */}
+      {points.length > 0 && (
+        <div className="mt-1 flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+          <span>{formatShortTime(points[0].timestamp)}</span>
+          {activePoint && (
+            (() => {
+              const info = getDirectionTooltipInfo(activePoint);
+              return (
+                <span className="truncate px-1.5 text-slate-600 dark:text-slate-300" title={info.tooltipText}>
+                  {hoverIdx !== null
+                    ? `${formatShortTime(activePoint.timestamp)} · ${activePoint.marketDirection} ${activePoint.confidencePct}%${info.isRiskExit ? ` (${info.riskExitLabel})` : ''} · PCR ${activePoint.pcr.toFixed(2)}`
+                    : `${points.length} scans · PCR ${activePoint.pcr.toFixed(2)}${activePoint.dteDays !== undefined ? ` · ${activePoint.dteDays.toFixed(1)}d` : ''}`}
+                </span>
+              );
+            })()
+          )}
+          <span>{formatShortTime(points[points.length - 1].timestamp)}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AlgoTraderView({
   state,
   runningCycle,
@@ -76,6 +460,8 @@ export function AlgoTraderView({
   lastError,
   liveTicks,
   openPaperPositions,
+  notificationPermission,
+  onToggleAlgoBrowserAlerts,
   onUpdateConfig,
   onToggleEnabled,
   onRunCycleNow,
@@ -157,6 +543,31 @@ export function AlgoTraderView({
     const a = document.createElement('a');
     a.href = url;
     a.download = `kitepulse_algo_trades_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportScanLogsCsv = () => {
+    if (filteredCycles.length === 0) return;
+    const csv = buildAlgoScanLogsCsv(filteredCycles);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kitepulse_algo_scan_logs_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportScanLogsJson = () => {
+    if (filteredCycles.length === 0) return;
+    const blob = new Blob([JSON.stringify(filteredCycles, null, 2)], {
+      type: 'application/json;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kitepulse_algo_scan_logs_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -339,6 +750,42 @@ export function AlgoTraderView({
           </div>
         )}
       </section>
+
+      {/* ACTIVE WATCHLIST SIGNAL & SPOT MINI TREND STRIP */}
+      {config.symbols.length > 0 && (
+        <section aria-label="Active watchlist signal and spot trends" className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs">
+            <h3 className="font-semibold text-slate-800 dark:text-slate-200">
+              Active Watchlist Signal &amp; Price Trend
+            </h3>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Line: Spot price · Bars: Signal Bull / Bear / Neutral % · Highlights shifts vs prior scan
+            </div>
+          </div>
+          <div
+            className={`grid gap-3 ${
+              config.symbols.length === 1
+                ? 'grid-cols-1'
+                : config.symbols.length === 2
+                  ? 'grid-cols-1 md:grid-cols-2'
+                  : 'grid-cols-1 md:grid-cols-3'
+            }`}
+          >
+            {config.symbols.map((sym) => {
+              const c = INDEX_CONFIGS[sym];
+              const liveSpot = liveTicks[`${c.spotExch}|${c.spotToken}`]?.lp;
+              return (
+                <WatchlistMiniTrendCard
+                  key={sym}
+                  sym={sym}
+                  logs={cycleLogs}
+                  liveSpot={liveSpot}
+                />
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* SECTION 1: COLLAPSIBLE SCHEDULE, WATCHLIST & RISK RULES */}
       <CollapsibleSection
@@ -575,6 +1022,162 @@ export function AlgoTraderView({
               Auto-Exit on AI reversal or Time-Stop
             </span>
           </label>
+
+          <label
+            className="inline-flex items-center gap-2 cursor-pointer select-none"
+            title="Never skips trades when DTE < 2 — automatically selects the next expiry (>= 2 DTE) option contract instead"
+          >
+            <input
+              type="checkbox"
+              checked={config.rollExpiryUnder2Dte}
+              onChange={(e) => onUpdateConfig({ rollExpiryUnder2Dte: e.target.checked })}
+              className="rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-500"
+            />
+            <span className="font-medium text-slate-700 dark:text-slate-300">
+              Use next expiry option when DTE &lt; 2
+            </span>
+          </label>
+        </div>
+
+        {/* Variable Chime & Desktop Notification Controls for Algo Entry / Exit */}
+        <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5">
+              <Volume2 className="w-3.5 h-3.5 text-slate-500" />
+              <span>Algo Entry &amp; Exit Chime / Notifications</span>
+            </span>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={config.chimePreset === 'off'}
+                onClick={() => playAlgoTradeChime('entry', config.chimePreset, config.chimeVolume)}
+                className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+              >
+                Test Entry
+              </button>
+              <button
+                type="button"
+                disabled={config.chimePreset === 'off'}
+                onClick={() => playAlgoTradeChime('exit_profit', config.chimePreset, config.chimeVolume)}
+                className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 text-sky-700 dark:text-sky-400 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+              >
+                Test Profit Exit
+              </button>
+              <button
+                type="button"
+                disabled={config.chimePreset === 'off'}
+                onClick={() => playAlgoTradeChime('exit_loss', config.chimePreset, config.chimeVolume)}
+                className="px-2.5 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 text-rose-700 dark:text-rose-400 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+              >
+                Test SL Exit
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Chime Tone Selector */}
+            <div className="flex flex-wrap items-center p-0.5 bg-slate-100 dark:bg-[#090D14] border border-slate-200 dark:border-slate-800 rounded-md">
+              {ALGO_CHIME_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  title={p.description}
+                  onClick={() => {
+                    onUpdateConfig({ chimePreset: p.id });
+                    if (p.id !== 'off') {
+                      playAlgoTradeChime('entry', p.id, config.chimeVolume);
+                    }
+                  }}
+                  className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap shrink-0 transition-colors ${
+                    config.chimePreset === p.id
+                      ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Volume Level */}
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+              <span>Vol</span>
+              <div className="flex items-center p-0.5 bg-slate-100 dark:bg-[#090D14] border border-slate-200 dark:border-slate-800 rounded-md">
+                {(
+                  [
+                    { label: 'Low', val: 0.25 },
+                    { label: 'Med', val: 0.6 },
+                    { label: 'High', val: 1.0 },
+                  ] as const
+                ).map((lvl) => (
+                  <button
+                    key={lvl.label}
+                    type="button"
+                    onClick={() => {
+                      onUpdateConfig({ chimeVolume: lvl.val });
+                      if (config.chimePreset !== 'off') {
+                        playAlgoTradeChime('entry', config.chimePreset, lvl.val);
+                      }
+                    }}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      Math.abs(config.chimeVolume - lvl.val) < 0.15
+                        ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {lvl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Entry / Exit Trigger Scope + Desktop Notification Toggle */}
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={config.notifyOnEntry}
+                onChange={(e) => onUpdateConfig({ notifyOnEntry: e.target.checked })}
+                className="rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-500"
+              />
+              <span className="text-slate-700 dark:text-slate-300">On Entry</span>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={config.notifyOnExit}
+                onChange={(e) => onUpdateConfig({ notifyOnExit: e.target.checked })}
+                className="rounded border-slate-300 dark:border-slate-700 text-sky-600 focus:ring-sky-500"
+              />
+              <span className="text-slate-700 dark:text-slate-300">On Exit / SL / TGT</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={onToggleAlgoBrowserAlerts}
+              disabled={notificationPermission === 'unsupported'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                config.browserNotifyAlgo && notificationPermission === 'granted'
+                  ? 'border-sky-500/60 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+              title="Send native desktop notifications on Algo entries and exits"
+            >
+              {config.browserNotifyAlgo && notificationPermission === 'granted' ? (
+                <Bell className="w-3.5 h-3.5" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {notificationPermission === 'denied'
+                  ? 'Desktop Blocked'
+                  : config.browserNotifyAlgo && notificationPermission === 'granted'
+                    ? 'Desktop Alerts On'
+                    : 'Desktop Alerts'}
+              </span>
+            </button>
+          </div>
         </div>
       </CollapsibleSection>
 
@@ -834,27 +1437,52 @@ export function AlgoTraderView({
         open={cyclesOpen}
         onToggle={() => setCyclesOpen((v) => !v)}
         actions={
-          <div className="flex items-center p-0.5 bg-slate-100 dark:bg-[#090D14] border border-slate-200 dark:border-slate-800 rounded-md">
-            {(
-              [
-                { id: 'all', label: 'All Scans' },
-                { id: 'acted', label: 'Trades Acted' },
-                { id: 'wait', label: 'Wait / Hold' },
-              ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setCycleFilter(f.id)}
-                className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap shrink-0 transition-colors ${
-                  cycleFilter === f.id
-                    ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center p-0.5 bg-slate-100 dark:bg-[#090D14] border border-slate-200 dark:border-slate-800 rounded-md">
+              {(
+                [
+                  { id: 'all', label: 'All Scans' },
+                  { id: 'acted', label: 'Trades Acted' },
+                  { id: 'wait', label: 'Wait / Hold' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setCycleFilter(f.id)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded whitespace-nowrap shrink-0 transition-colors ${
+                    cycleFilter === f.id
+                      ? 'bg-slate-900 text-white dark:bg-sky-600 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {filteredCycles.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportScanLogsCsv}
+                  title="Download scan cycle logs as CSV"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportScanLogsJson}
+                  title="Download full structured scan cycle logs as JSON"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>JSON</span>
+                </button>
+              </>
+            )}
           </div>
         }
       >
@@ -872,6 +1500,8 @@ export function AlgoTraderView({
                   : log.marketDirection === 'BEAR'
                     ? 'text-rose-600 dark:text-rose-400'
                     : 'text-amber-600 dark:text-amber-400';
+
+              const dirInfo = getDirectionTooltipInfo(log);
 
               return (
                 <div key={log.id} className="text-xs">
@@ -894,12 +1524,20 @@ export function AlgoTraderView({
                         {INDEX_CONFIGS[log.symbol]?.shortLabel || log.symbol}
                       </span>
                       <span className="text-slate-400" aria-hidden="true">·</span>
-                      <span className={`font-bold whitespace-nowrap ${dirColor}`}>
-                        {log.marketDirection}
-                      </span>
-                      <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {log.confidencePct}%
-                      </span>
+                      <HoverTooltip text={dirInfo.tooltipText} placement="right">
+                        <span className={`font-bold whitespace-nowrap ${dirColor}`}>
+                          {log.marketDirection}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {log.confidencePct}%
+                        </span>
+                        {dirInfo.isRiskExit && (
+                          <span className="font-sans text-[11px] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap">
+                            (Risk Exit)
+                          </span>
+                        )}
+                        <Info className="w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
+                      </HoverTooltip>
                       <span className="text-slate-400" aria-hidden="true">·</span>
                       <span
                         className={`font-semibold truncate ${

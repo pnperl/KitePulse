@@ -1,4 +1,5 @@
 import type {
+  AlgoChimePreset,
   AlgoConfig,
   AlgoCycleLog,
   AlgoEngineState,
@@ -10,6 +11,15 @@ import type { PaperClosedTrade } from '../types/paper.ts';
 const ALGO_STORAGE_KEY = 'kitepulse_algo_trader_v1';
 
 export const ALGO_INTERVAL_PRESETS = [5, 15, 30, 45, 60] as const;
+
+const VALID_CHIME_PRESETS = new Set<AlgoChimePreset>([
+  'classic',
+  'bell',
+  'pulse',
+  'radar',
+  'chime',
+  'off',
+]);
 
 export function createDefaultAlgoConfig(initialSymbol: IndexSymbol = 'NIFTY'): AlgoConfig {
   return {
@@ -24,6 +34,12 @@ export function createDefaultAlgoConfig(initialSymbol: IndexSymbol = 'NIFTY'): A
     maxHoldMinutes: 90,
     allowAutoEntry: true,
     allowAutoExit: true,
+    rollExpiryUnder2Dte: true,
+    chimePreset: 'classic',
+    chimeVolume: 0.6,
+    notifyOnEntry: true,
+    notifyOnExit: true,
+    browserNotifyAlgo: false,
   };
 }
 
@@ -80,6 +96,17 @@ export function loadAlgoState(fallbackSymbol: IndexSymbol = 'NIFTY'): AlgoEngine
       ),
       allowAutoEntry: parsed.config?.allowAutoEntry ?? true,
       allowAutoExit: parsed.config?.allowAutoExit ?? true,
+      rollExpiryUnder2Dte: parsed.config?.rollExpiryUnder2Dte ?? true,
+      chimePreset: VALID_CHIME_PRESETS.has(parsed.config?.chimePreset as AlgoChimePreset)
+        ? (parsed.config!.chimePreset as AlgoChimePreset)
+        : defaults.chimePreset,
+      chimeVolume: Math.max(
+        0.1,
+        Math.min(1, Number.isFinite(Number(parsed.config?.chimeVolume)) ? Number(parsed.config?.chimeVolume) : defaults.chimeVolume),
+      ),
+      notifyOnEntry: parsed.config?.notifyOnEntry ?? true,
+      notifyOnExit: parsed.config?.notifyOnExit ?? true,
+      browserNotifyAlgo: Boolean(parsed.config?.browserNotifyAlgo),
     };
 
     const nextCycleAt =
@@ -214,6 +241,58 @@ export function buildAlgoTradesCsv(trades: AlgoTradeRecord[]): string {
     t.netPnlRs !== undefined ? t.netPnlRs.toFixed(2) : '',
     t.netPnlPct !== undefined ? t.netPnlPct.toFixed(2) : '',
     t.exitLogic ?? t.plannedExitLogic,
+  ]);
+  return [header.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
+}
+
+export function buildAlgoScanLogsCsv(logs: AlgoCycleLog[]): string {
+  const esc = (v: unknown) => {
+    const s = String(v ?? '').replace(/"/g, '""');
+    return `"${s}"`;
+  };
+  const header = [
+    'Timestamp',
+    'Symbol',
+    'Spot',
+    'Spot Day %',
+    'PCR',
+    'Expiry',
+    'DTE (Days)',
+    'Signal Direction',
+    'Confidence %',
+    'Decision',
+    'Acted',
+    'Action Taken',
+    'Contract',
+    'Price',
+    'Conditions Checked',
+    'Entry / Filter Logic',
+    'Exit / Risk Logic',
+    'Guardrail Notes',
+    'Error',
+  ];
+  const rows = logs.map((l) => [
+    new Date(l.timestamp).toISOString(),
+    l.symbol,
+    l.spot > 0 ? l.spot.toFixed(2) : '',
+    l.spotDayPct !== undefined ? l.spotDayPct.toFixed(2) : '',
+    l.pcr.toFixed(2),
+    l.expiryLabel ?? '',
+    l.dteDays !== undefined ? l.dteDays.toFixed(1) : '',
+    l.marketDirection,
+    l.confidencePct,
+    l.decision,
+    l.acted ? 'YES' : 'NO',
+    l.actionTaken,
+    l.tsym ?? '',
+    l.price !== undefined ? l.price.toFixed(2) : '',
+    l.conditionsChecked
+      .map((c) => `[${c.status}] ${c.name}: ${c.value} (${c.detail})`)
+      .join(' | '),
+    l.entryLogic,
+    l.exitLogic,
+    l.guardrailNotes.join(' | '),
+    l.error ?? '',
   ]);
   return [header.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
 }

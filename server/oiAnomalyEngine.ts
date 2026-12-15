@@ -55,10 +55,11 @@ const SENSITIVITY_CONFIG: Record<
 
 export function classifyBuildup(priceChgPct: number, oiChg: number): BuildupType {
   if (Math.abs(oiChg) < 500) return 'Neutral';
-  if (oiChg > 0 && priceChgPct > 0.35) return 'Long Buildup';
-  if (oiChg > 0 && priceChgPct <= 0.35) return 'Short Buildup';
-  if (oiChg < 0 && priceChgPct > 0.35) return 'Short Covering';
-  if (oiChg < 0 && priceChgPct <= 0.35) return 'Long Unwinding';
+  if (oiChg > 0 && priceChgPct > 0.45) return 'Long Buildup';
+  if (oiChg > 0 && priceChgPct <= 0.45) return 'Short Buildup';
+  // Never classify passive OI reduction without meaningful price movement (>= 1.0%)
+  if (oiChg < 0 && priceChgPct >= 1.0) return 'Short Covering';
+  if (oiChg < 0 && priceChgPct <= -1.0) return 'Long Unwinding';
   return 'Neutral';
 }
 
@@ -138,7 +139,8 @@ export class OiAnomalyEngine {
       }
 
       candidates.sort((a, b) => b.absChg - a.absChg);
-      for (const c of candidates.slice(0, 2)) {
+      for (const c of candidates) {
+        if (initialSpikes.length >= 2) break;
         const ev = this.buildEventFromDelta({
           symbol: chain.symbol,
           exch: c.leg.exch,
@@ -154,6 +156,7 @@ export class OiAnomalyEngine {
           ltp: c.leg.lp,
           priceDeltaPct: c.leg.chgPct,
         });
+        if (!ev) continue;
         this.pushAnomaly(ev);
         initialSpikes.push(ev);
       }
@@ -233,8 +236,6 @@ export class OiAnomalyEngine {
       return null;
     }
 
-    tracked.lastAlertAt = now;
-
     const ev = this.buildEventFromDelta({
       symbol: tracked.symbol,
       exch: tracked.exch,
@@ -251,8 +252,76 @@ export class OiAnomalyEngine {
       priceDeltaPct: Number(priceDeltaPct.toFixed(2)),
     });
 
+    if (!ev) {
+      // Unconfirmed OI reduction or weak isolated tick — do not lock cooldown or fire noisy alert
+      return null;
+    }
+
+    tracked.lastAlertAt = now;
     this.pushAnomaly(ev);
     return ev;
+  }
+
+  /**
+   * Computes live multi-factor chain context (Spot day %, chain PCR, net PE-CE OI change,
+   * and opposite-leg OI activity at the same strike) to validate OI anomalies before alerting.
+   */
+  private getStrikeConfluence(symbol: IndexSymbol, strike: number, optt: 'CE' | 'PE'): {
+    spotDayPct: number;
+    pcr: number;
+    netPutCallOiChg: number;
+    oppositeLegOiChg: number;
+    oppositeLegChgPct: number;
+  } {
+    const chain = this.latestChains.get(symbol);
+    if (!chain || chain.rows.length === 0) {
+      return {
+        spotDayPct: 0,
+        pcr: 1,
+        netPutCallOiChg: 0,
+        oppositeLegOiChg: 0,
+        oppositeLegChgPct: 0,
+      };
+    }
+
+    let totalCeOi = 0;
+    let totalPeOi = 0;
+    let totalCeOiChg = 0;
+    let totalPeOiChg = 0;
+    let oppositeLegOiChg = 0;
+    let oppositeLegChgPct = 0;
+
+    for (const r of chain.rows) {
+      if (r.CE) {
+        totalCeOi += r.CE.oi;
+        totalCeOiChg += r.CE.oiChg;
+      }
+      if (r.PE) {
+        totalPeOi += r.PE.oi;
+        totalPeOiChg += r.PE.oiChg;
+      }
+      if (r.strike === strike) {
+        const opp = optt === 'CE' ? r.PE : r.CE;
+        if (opp) {
+          oppositeLegOiChg = opp.oiChg;
+          oppositeLegChgPct = opp.chgPct;
+        }
+      }
+    }
+
+    const spotDayPct =
+      chain.spotPrevClose > 0
+        ? Number((((chain.spot - chain.spotPrevClose) / chain.spotPrevClose) * 100).toFixed(2))
+        : 0;
+    const pcr = totalCeOi > 0 ? Number((totalPeOi / totalCeOi).toFixed(2)) : 1;
+
+    return {
+      spotDayPct,
+      pcr,
+      netPutCallOiChg: totalPeOiChg - totalCeOiChg,
+      oppositeLegOiChg,
+      oppositeLegChgPct,
+    };
   }
 
   private buildEventFromDelta(input: {
@@ -269,13 +338,15 @@ export class OiAnomalyEngine {
     velocityMultiple: number;
     ltp: number;
     priceDeltaPct: number;
-  }): OiAnomalyEvent {
+  }): OiAnomalyEvent | null {
+    const conf = this.getStrikeConfluence(input.symbol, input.strike, input.optt);
     let category: AnomalyCategory;
     let implication: 'Bullish' | 'Bearish' | 'Volatile';
+    const confirmTags: string[] = [];
 
     if (input.oiDelta > 0) {
       if (input.optt === 'CE') {
-        if (input.priceDeltaPct > 0.65) {
+        if (input.priceDeltaPct > 0.75) {
           category = 'Call Long Buildup';
           implication = 'Bullish';
         } else {
@@ -283,7 +354,7 @@ export class OiAnomalyEngine {
           implication = 'Bearish';
         }
       } else {
-        if (input.priceDeltaPct > 0.65) {
+        if (input.priceDeltaPct > 0.75) {
           category = 'Put Long Buildup';
           implication = 'Bearish';
         } else {
@@ -291,10 +362,28 @@ export class OiAnomalyEngine {
           implication = 'Bullish';
         }
       }
+
+      // Evaluate multi-factor confluence for OI addition spikes
+      if (implication === 'Bullish') {
+        if (conf.spotDayPct >= 0.12) confirmTags.push(`Spot +${conf.spotDayPct.toFixed(2)}%`);
+        if (conf.pcr >= 1.02 || conf.netPutCallOiChg > 0) confirmTags.push(`PCR ${conf.pcr.toFixed(2)}`);
+      } else {
+        if (conf.spotDayPct <= -0.12) confirmTags.push(`Spot ${conf.spotDayPct.toFixed(2)}%`);
+        if (conf.pcr <= 0.98 || conf.netPutCallOiChg < 0) confirmTags.push(`PCR ${conf.pcr.toFixed(2)}`);
+      }
+      // On conservative mode, require at least 1 broader confluence factor so isolated noise spikes are filtered
+      if (this.sensitivity === 'conservative' && confirmTags.length === 0) {
+        return null;
+      }
     } else {
-      // OI declined: distinguish Short Covering (price rising) from Long Unwinding (price falling)
+      // NEVER classify OI reduction alone!
+      // Require strong option price move (>= 1.25%) PLUS multi-factor confirmation (Spot + PCR/Net OI + Opposite-leg activity)
+      if (Math.abs(input.priceDeltaPct) < 1.25) {
+        return null;
+      }
+
       if (input.optt === 'CE') {
-        if (input.priceDeltaPct >= 0.25) {
+        if (input.priceDeltaPct >= 1.25) {
           category = 'Call Short Covering';
           implication = 'Bullish';
         } else {
@@ -302,7 +391,7 @@ export class OiAnomalyEngine {
           implication = 'Bearish';
         }
       } else {
-        if (input.priceDeltaPct >= 0.25) {
+        if (input.priceDeltaPct >= 1.25) {
           category = 'Put Short Covering';
           implication = 'Bearish';
         } else {
@@ -310,14 +399,60 @@ export class OiAnomalyEngine {
           implication = 'Bullish';
         }
       }
+
+      let confirmations = 0;
+      if (implication === 'Bullish') {
+        if (conf.spotDayPct >= 0.15) {
+          confirmations += 1;
+          confirmTags.push(`Spot +${conf.spotDayPct.toFixed(2)}%`);
+        }
+        if (conf.pcr >= 1.02 || conf.netPutCallOiChg > 0) {
+          confirmations += 1;
+          confirmTags.push(`PCR ${conf.pcr.toFixed(2)}`);
+        }
+        // Opposite leg confirmation: PE writing (PE OI rising while CE sheds) or CE buying momentum
+        if (
+          (input.optt === 'CE' && conf.oppositeLegOiChg > 0) ||
+          (input.optt === 'PE' && conf.oppositeLegChgPct > 0.8)
+        ) {
+          confirmations += 1;
+          confirmTags.push(input.optt === 'CE' ? 'PE writing confluence' : 'CE price surge');
+        }
+      } else {
+        if (conf.spotDayPct <= -0.15) {
+          confirmations += 1;
+          confirmTags.push(`Spot ${conf.spotDayPct.toFixed(2)}%`);
+        }
+        if (conf.pcr <= 0.98 || conf.netPutCallOiChg < 0) {
+          confirmations += 1;
+          confirmTags.push(`PCR ${conf.pcr.toFixed(2)}`);
+        }
+        if (
+          (input.optt === 'PE' && conf.oppositeLegOiChg > 0) ||
+          (input.optt === 'CE' && conf.oppositeLegChgPct > 0.8)
+        ) {
+          confirmations += 1;
+          confirmTags.push(input.optt === 'PE' ? 'CE writing confluence' : 'PE price surge');
+        }
+      }
+
+      // Require at least 2 independent confirmations alongside price move before firing any OI-reduction alert
+      const minConfirmations = this.sensitivity === 'aggressive' ? 1 : 2;
+      if (confirmations < minConfirmations) {
+        return null;
+      }
+      confirmTags.unshift(`LTP ${input.priceDeltaPct >= 0 ? '+' : ''}${input.priceDeltaPct.toFixed(1)}%`);
     }
 
     const severity: AnomalySeverity =
-      input.velocityMultiple >= 3.2 || Math.abs(input.oiDeltaPct) >= 2.5 ? 'high' : 'elevated';
+      (input.velocityMultiple >= 3.2 || Math.abs(input.oiDeltaPct) >= 2.5) && confirmTags.length >= 1
+        ? 'high'
+        : 'elevated';
 
     const dirVerb = input.oiDelta > 0 ? 'added' : 'shed';
     const deltaLakhs = `${(Math.abs(input.oiDelta) / 1e5).toFixed(2)}L`;
-    const summary = `${input.strike} ${input.optt} ${dirVerb} ${deltaLakhs} OI (${input.oiDeltaPct > 0 ? '+' : ''}${input.oiDeltaPct}%, ${input.velocityMultiple}× norm)`;
+    const confSuffix = confirmTags.length > 0 ? ` · Confirmed: ${confirmTags.join(', ')}` : '';
+    const summary = `${input.strike} ${input.optt} ${dirVerb} ${deltaLakhs} OI (${input.oiDeltaPct > 0 ? '+' : ''}${input.oiDeltaPct}%, ${input.velocityMultiple}× norm)${confSuffix}`;
 
     return {
       id: crypto.randomUUID(),

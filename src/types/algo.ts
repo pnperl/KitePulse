@@ -14,6 +14,8 @@ export interface AlgoConditionCheck {
   detail: string;
 }
 
+export type AlgoChimePreset = 'classic' | 'bell' | 'pulse' | 'radar' | 'chime' | 'off';
+
 export interface AlgoConfig {
   enabled: boolean;
   intervalMinutes: number; // Variable scan cadence, default 30 min (1..240)
@@ -26,6 +28,12 @@ export interface AlgoConfig {
   maxHoldMinutes: number;
   allowAutoEntry: boolean;
   allowAutoExit: boolean;
+  rollExpiryUnder2Dte: boolean; // Skip < 2 DTE options and auto-roll new entries to next expiry
+  chimePreset: AlgoChimePreset;
+  chimeVolume: number; // 0.1..1.0
+  notifyOnEntry: boolean;
+  notifyOnExit: boolean;
+  browserNotifyAlgo: boolean;
 }
 
 export interface AlgoOpenPositionSnapshot {
@@ -62,6 +70,7 @@ export interface AlgoEvaluationRequest {
     | 'maxHoldMinutes'
     | 'allowAutoEntry'
     | 'allowAutoExit'
+    | 'rollExpiryUnder2Dte'
   >;
   openPositions: AlgoOpenPositionSnapshot[];
   totalOpenPositions: number;
@@ -86,12 +95,14 @@ export interface AlgoEvaluationResponse {
   selectedLtp: number | null;
   lotSize: number;
   expiryLabel: string;
+  dteDays?: number;
   slPct: number;
   targetPct: number;
   slPrice: number | null;
   targetPrice: number | null;
   exitPositionKey: string | null;
   exitTriggerType?: 'Algo AI Exit' | 'Algo Time-Stop' | 'Stop-Loss Hit' | 'Target Hit' | null;
+  directionNote?: string;
   entryLogic: string;
   entryFactors: string[];
   exitLogic: string;
@@ -147,9 +158,14 @@ export interface AlgoCycleLog {
   timestamp: number;
   symbol: IndexSymbol;
   spot: number;
+  spotDayPct?: number;
   pcr: number;
+  expiryLabel?: string;
+  dteDays?: number;
   marketDirection: 'BULL' | 'BEAR' | 'NEUTRAL';
   confidencePct: number;
+  directionNote?: string;
+  exitTriggerType?: 'Algo AI Exit' | 'Algo Time-Stop' | 'Stop-Loss Hit' | 'Target Hit' | null;
   decision: AlgoDecisionType;
   actionTaken: string; // e.g., "Entered BUY 1L 25750 CE @ ₹142.50" or "No Trade (WAIT)"
   acted: boolean;

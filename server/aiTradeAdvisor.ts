@@ -248,6 +248,91 @@ function estimateRoundTripCharges(
   return Number((brokerage + exchangeTx + sttOrCtt + sebi + stamp + gst).toFixed(2));
 }
 
+// --- Token-Optimization Compact Serializers (cuts prompt token footprint ~55-65%) ---
+function fmtLakhs(n: number): string {
+  const abs = Math.abs(n);
+  if (abs >= 1e5) return `${n >= 0 ? '' : '-'}${(abs / 1e5).toFixed(1)}L`;
+  if (abs >= 1e3) return `${n >= 0 ? '' : '-'}${(abs / 1e3).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function compactCandidatesForPrompt(
+  candidates: AiCandidateContract[],
+  spot: number,
+  maxCount = 6,
+): string[] {
+  const valid = candidates.filter((c) => c.ltp > 0 && Number.isFinite(c.strike));
+  const sorted = [...valid].sort(
+    (a, b) => Math.abs(a.strike - spot) - Math.abs(b.strike - spot),
+  );
+  // Balance CE & PE near ATM when both exist
+  const ces = sorted.filter((c) => c.optt === 'CE');
+  const pes = sorted.filter((c) => c.optt === 'PE');
+  const picked: AiCandidateContract[] = [];
+  if (ces.length > 0 && pes.length > 0) {
+    const half = Math.max(2, Math.floor(maxCount / 2));
+    picked.push(...ces.slice(0, half), ...pes.slice(0, half));
+  } else {
+    picked.push(...sorted.slice(0, maxCount));
+  }
+  return picked.slice(0, maxCount).map((c) => {
+    const parts = [
+      `${c.strike}${c.optt}`,
+      `lp=${c.ltp.toFixed(1)}`,
+      `oi=${fmtLakhs(c.oi)}`,
+      `chg=${c.oiChg >= 0 ? '+' : ''}${fmtLakhs(c.oiChg)}`,
+    ];
+    if (typeof c.delta === 'number') parts.push(`d=${c.delta.toFixed(2)}`);
+    if (typeof c.iv === 'number') parts.push(`iv=${c.iv.toFixed(0)}`);
+    if (typeof c.theta === 'number') parts.push(`th=${c.theta.toFixed(1)}`);
+    return parts.join(',');
+  });
+}
+
+function compactTrendForPrompt(trend?: AiMarketTrendContext): Record<string, unknown> | undefined {
+  if (!trend) return undefined;
+  const out: Record<string, unknown> = {
+    dir: trend.intradayTrend,
+    dayPct: trend.spotDayPct,
+  };
+  if (trend.spotChange3hPct !== null) out.chg3hPct = trend.spotChange3hPct;
+  if (trend.ema9VsEma21Pct !== null) out.ema9v21Pct = trend.ema9VsEma21Pct;
+  if (trend.rsi14 !== null) out.rsi14 = trend.rsi14;
+  if (trend.resistanceWall !== null) out.ceWall = trend.resistanceWall;
+  if (trend.supportWall !== null) out.peWall = trend.supportWall;
+  if (trend.maxPain !== null) out.mp = trend.maxPain;
+  if (trend.verifiedResistance) {
+    out.vR1 = `${trend.verifiedResistance.price}(${trend.verifiedResistance.distancePct}%,${trend.verifiedResistance.tier})`;
+  }
+  if (trend.verifiedSupport) {
+    out.vS1 = `${trend.verifiedSupport.price}(${trend.verifiedSupport.distancePct}%,${trend.verifiedSupport.tier})`;
+  }
+  return out;
+}
+
+function compactSrForPrompt(sr: SupportResistanceResponse | null): Record<string, unknown> | undefined {
+  if (!sr) return undefined;
+  return {
+    note: sr.proximityNote.slice(0, 140),
+    tfs: sr.timeframeSummaries.map((t) => `${t.timeframe}:${t.trend}`).join(','),
+    R: sr.resistances
+      .slice(0, 2)
+      .map((r) => `${r.label}=${r.price}(+${r.distancePct}%,${r.tier},${r.touches}t)`),
+    S: sr.supports
+      .slice(0, 2)
+      .map((s) => `${s.label}=${s.price}(${s.distancePct}%,${s.tier},${s.touches}t)`),
+  };
+}
+
+function compactAnomaliesForPrompt(anomalies: OiAnomalyEvent[]): string[] {
+  return anomalies
+    .slice(0, 3)
+    .map(
+      (a) =>
+        `${a.strike}${a.optt} ${a.category} (${a.implication}, ${a.oiDeltaPct >= 0 ? '+' : ''}${a.oiDeltaPct}%, ${a.velocityMultiple}x)`,
+    );
+}
+
 /**
  * Deterministically infers the directionally-aligned option-buying leg (CE vs PE)
  * from the signal category, signal implication, and overall market bias.
@@ -337,6 +422,7 @@ export async function generateAiPaperOrderPrompt(
 ): Promise<AiOrderPromptResponse> {
   const lots = Math.max(1, Math.min(50, Math.round(Number(req.lots) || 1)));
   const manualOverride = Boolean(req.manualOverride);
+  const spotBucket = Math.round((Number(req.spot) || 0) / Math.max(1, (Number(req.spot) || 1000) * 0.0008));
   const cacheKey = [
     req.symbol,
     req.signalCategory,
@@ -345,7 +431,7 @@ export async function generateAiPaperOrderPrompt(
     req.optt,
     lots,
     manualOverride ? 'M' : 'A',
-    Math.round(Number(req.spot) || 0),
+    spotBucket,
   ].join('|');
 
   const now = Date.now();
@@ -367,7 +453,7 @@ export async function generateAiPaperOrderPrompt(
           if (v.expiresAt <= cutoff) recentPlanCache.delete(k);
         }
       }
-      recentPlanCache.set(cacheKey, { expiresAt: Date.now() + 8_000, plan });
+      recentPlanCache.set(cacheKey, { expiresAt: Date.now() + 45_000, plan });
       return plan;
     })
     .finally(() => {
@@ -408,75 +494,37 @@ async function computeAiPaperOrderPrompt(
       : rawCandidates;
   const candidatePoolForAi = alignedCandidates.length > 0 ? alignedCandidates : rawCandidates;
 
-  const directionRule =
-    desiredOptt === 'PE'
-      ? 'STRICT DIRECTIONAL RULE: This is a BEARISH signal (e.g., Call Writing resistance or Put Short Covering). NEVER recommend BUY CE. For option buying, you MUST pick a PE strike (BUY PE) from candidateContracts (or WAIT if risk-reward is poor).'
-      : desiredOptt === 'CE'
-        ? 'STRICT DIRECTIONAL RULE: This is a BULLISH signal (e.g., Put Writing support or Call Short Covering). NEVER recommend BUY PE. For option buying, you MUST pick a CE strike (BUY CE) from candidateContracts (or WAIT if risk-reward is poor).'
-        : 'Signal is Neutral; align strike selection with marketBias or recommend WAIT if direction is unclear.';
-
-  const modeRule = manualOverride
-    ? `MANUAL STRIKE OVERRIDE MODE: The trader explicitly overrode the strike to ${req.strike} ${req.optt} (${req.tsym}) @ ₹${req.ltp}. You MUST keep selectedStrike=${req.strike} and selectedOptt="${req.optt}". If this manual choice contradicts the ${req.signalImplication} signal (e.g. CE on Bearish Call Writing, or PE on Bullish Put Writing), set action="WAIT" (or "SELL" if selling the written strike aligns with the bearish/bullish flow) and clearly explain the directional mismatch in strikeSelectionNote and riskWarning.`
-    : `DYNAMIC AI STRIKE SELECTION MODE: Select the single best liquid strike from candidateContracts (preferring ATM or 1-step ITM with healthy 0.45-0.65 delta, reasonable IV/theta, and strong OI liquidity) that aligns with the signal direction. Return its exact strike in selectedStrike and option type in selectedOptt, plus a concise 1-sentence strikeSelectionNote explaining why you chose that strike over other strikes.`;
-
   const maxSlPct = isMcx ? 18 : 20;
   const maxTgtPct = isMcx ? 42 : 50;
 
-  const systemInstruction = `You are a capital-preservation-first quantitative Indian ${isMcx ? 'MCX Commodity' : 'NSE/BSE Index'} options risk analyst assisting a trader in a SIMULATED PAPER TRADING terminal.
-Analyze the live OI anomaly, full option-chain bias, AND the 3-hour spot candle trend before recommending an intraday bracket plan.
+  const systemInstruction = `Indian ${isMcx ? 'MCX' : 'NSE/BSE'} options risk analyst (paper desk). Return terse JSON only.
 Rules:
-1. ${directionRule}
-2. ${modeRule}
-3. CAPITAL PRESERVATION & CONFLUENCE GATE: Default to action="WAIT" whenever (a) the OI anomaly conflicts with marketBias or the 3-hour spot candle trend/EMA9-vs-EMA21 direction, (b) spot is pressing directly into a major OI wall with <0.5% room, or (c) high theta burn / elevated IV makes a multi-hour option buy vulnerable to 20-30% bleed.
-4. TIGHT RISK MANAGEMENT: Keep Stop-Loss % strictly between 10 and ${maxSlPct} (never wide 25-35% stops that bleed capital over 2-3 hours!), Target % between 20 and ${maxTgtPct} (>= 1.6:1 R:R), confidence 0-100, 2-3 crisp institutional rationale bullets under 18 words each, and 1 concise risk warning under 22 words.
-5. Account for DTE, IV crush, Delta, Theta burn per hour, and ${isMcx ? 'MCX Crude/Commodity whipsaws around global sessions' : 'index expiry gamma'} when calibrating SL% and Target%.
-6. Output valid JSON strictly matching the schema.`;
+1. ${desiredOptt === 'PE' ? 'BEARISH signal: pick PE (BUY PE) or WAIT; never BUY CE.' : desiredOptt === 'CE' ? 'BULLISH signal: pick CE (BUY CE) or WAIT; never BUY PE.' : 'Neutral signal: align with bias or WAIT.'}
+2. ${manualOverride ? `Manual override: keep strike=${req.strike} optt=${req.optt}; set WAIT if counter-signal.` : 'Pick 1 liquid ATM/1-step-ITM strike (0.45-0.65 delta) from cands.'}
+3. Default WAIT if signal conflicts with bias/3h trend/EMA9v21, or spot <0.5% from strong OI wall, or theta/IV bleed risk is high.
+4. Keep slPct 10-${maxSlPct}, targetPct 20-${maxTgtPct} (R:R>=1.6). Keep strikeSelectionNote <=16 words, rationale = 2 short bullets (<=14 words each), riskWarning <=16 words.`;
 
-  const userPrompt = JSON.stringify({
-    market: isMcx ? 'MCX Commodity F&O' : 'NSE/BSE Index F&O',
-    symbol: req.symbol,
-    selectionMode: manualOverride ? 'MANUAL_OVERRIDE' : 'AI_PICKED',
-    triggeringContract: {
-      tsym: req.tsym,
-      strike: req.strike,
-      optionType: req.optt,
-      currentPremiumINR: req.ltp,
-      ivPct: req.iv ?? null,
-      delta: req.delta ?? null,
-      thetaPerDay: req.theta ?? null,
-      openInterest: req.oi ?? null,
-      openInterestChange: req.oiChg ?? null,
-    },
-    underlyingSpotINR: req.spot,
+  const compactPayload: Record<string, unknown> = {
+    sym: req.symbol,
+    mode: manualOverride ? 'MANUAL' : 'AI',
+    trig: `${req.strike}${req.optt} lp=${req.ltp} iv=${req.iv ?? '-'} d=${req.delta ?? '-'} th=${req.theta ?? '-'}`,
+    spot: req.spot,
     pcr: req.pcr,
-    marketBias: req.marketBias,
-    dteDays: req.dteDays,
-    lotSize,
-    lots,
-    intradayTrendContext: req.trendContext ?? null,
-    signal: {
-      category: req.signalCategory,
-      summary: req.signalSummary,
-      implication: req.signalImplication,
-      alignedBuyOptionType: desiredOptt ?? 'NEUTRAL',
-    },
-    candidateContracts: manualOverride
-      ? undefined
-      : candidatePoolForAi.slice(0, 12).map((c) => ({
-          strike: c.strike,
-          optt: c.optt,
-          ltp: c.ltp,
-          oi: c.oi,
-          oiChg: c.oiChg,
-          iv: c.iv ?? null,
-          delta: c.delta ?? null,
-          theta: c.theta ?? null,
-        })),
-  });
+    bias: req.marketBias,
+    dte: Number(req.dteDays.toFixed(1)),
+    sig: `${req.signalCategory}|${req.signalImplication}|${req.signalSummary.slice(0, 90)}`,
+  };
+  const ct = compactTrendForPrompt(req.trendContext);
+  if (ct) compactPayload.tr = ct;
+  if (!manualOverride) {
+    compactPayload.cands = compactCandidatesForPrompt(candidatePoolForAi, req.spot, 6);
+  }
+  const userPrompt = JSON.stringify(compactPayload);
 
   const parsed = await callGeminiStructuredJson<RawGeminiTradePlan>({
-    contents: `Evaluate this live options signal and select/evaluate the best simulated paper trade:\n${userPrompt}`,
+    contents: `Analyze and return JSON:\n${userPrompt}`,
     systemInstruction,
+    preferLiteFirst: true,
     responseSchema: {
       type: Type.OBJECT,
       properties: {
@@ -862,7 +910,8 @@ export async function runAiMarketScan(
   req: AiMarketScanRequest,
   enrichment: AiMarketScanEnrichment = {},
 ): Promise<AiMarketScanResponse> {
-  const cacheKey = `${req.symbol}|${Math.round(req.spot)}|${req.pcr.toFixed(2)}|${req.marketBias}`;
+  const spotBucket = Math.round(req.spot / Math.max(1, req.spot * 0.0008));
+  const cacheKey = `${req.symbol}|${spotBucket}|${req.pcr.toFixed(2)}|${req.marketBias}`;
   const now = Date.now();
   if (!req.forceRefresh) {
     const cached = recentScanCache.get(cacheKey);
@@ -884,7 +933,7 @@ export async function runAiMarketScan(
           if (v.expiresAt <= cutoff) recentScanCache.delete(k);
         }
       }
-      recentScanCache.set(cacheKey, { expiresAt: Date.now() + 12_000, result });
+      recentScanCache.set(cacheKey, { expiresAt: Date.now() + 45_000, result });
       return result;
     })
     .finally(() => {
@@ -923,75 +972,35 @@ async function computeAiMarketScan(
       ? Number((((req.spot - req.spotPrevClose) / req.spotPrevClose) * 100).toFixed(2))
       : trend?.spotDayPct ?? 0;
 
-  const systemInstruction = `You are a concise, high-accuracy Indian ${isMcx ? 'MCX Commodity' : 'NSE/BSE Index'} live market scanner for a simulated paper trading terminal.
-Your job is to give a crystal-clear, plain-English BULL / BEAR / NEUTRAL directional scan grounded strictly in the live spot trend, multi-timeframe (5m, 15m, 1H, 1D) verified support & resistance, live PCR, OI walls, and recent OI anomalies.
+  const systemInstruction = `Indian ${isMcx ? 'MCX' : 'NSE/BSE'} live market scanner. Return terse JSON.
 Rules:
-1. Return direction: "BULL", "BEAR", or "NEUTRAL".
-2. Return suggestedAction: "BUY CE" ONLY if direction="BULL" AND trend/MTF S&R allow upside room; "BUY PE" ONLY if direction="BEAR" AND trend/MTF S&R allow downside room; otherwise "WAIT".
-3. NEVER suggest "BUY CE" when direction is BEAR, and NEVER suggest "BUY PE" when direction is BULL.
-4. If spot is sitting directly into a Strong verified resistance (<0.45% away) on a bullish scan, or directly into a Strong verified support (<0.45% away) on a bearish scan, set suggestedAction="WAIT" and give the exact breakout/breakdown trigger level in keyTrigger.
-5. Keep headline under 18 words, bullFactors (2-3 short items), bearFactors (2-3 short items), keyTrigger (1 crisp actionable line), and invalidationLevel (1 crisp level).
-6. Output valid JSON strictly matching the schema.`;
+1. direction: BULL, BEAR, or NEUTRAL from spot trend, MTF S&R, PCR, OI flow.
+2. suggestedAction: BUY CE only if BULL+upside room; BUY PE only if BEAR+downside room; else WAIT.
+3. If spot <0.45% from Strong R1 on BULL or Strong S1 on BEAR, set WAIT and give breakout trigger.
+4. Keep headline <=14 words, bullFactors/bearFactors = 2 crisp items (<=12 words each), keyTrigger & invalidationLevel <=14 words.`;
 
-  const userPrompt = JSON.stringify({
-    market: isMcx ? 'MCX Commodity F&O' : 'NSE/BSE Index F&O',
-    symbol: req.symbol,
-    label: cfg.label,
+  const scanPayload: Record<string, unknown> = {
+    sym: req.symbol,
     spot: req.spot,
-    spotDayPct,
+    dayPct: spotDayPct,
     pcr: req.pcr,
-    chainBias: req.marketBias,
-    realtimeScoreHint: {
-      direction: req.realtimeDirection ?? 'NEUTRAL',
-      bullPct: req.realtimeBullPct ?? 50,
-    },
-    intradayTrend: trend ?? null,
-    mtfSupportResistance: sr
-      ? {
-          proximityNote: sr.proximityNote,
-          timeframes: sr.timeframeSummaries,
-          topResistances: sr.resistances.slice(0, 3).map((r) => ({
-            label: r.label,
-            price: r.price,
-            distancePct: r.distancePct,
-            tier: r.tier,
-            touches: r.touches,
-            timeframes: r.timeframes,
-            oiConfluence: r.oiConfluence ?? null,
-          })),
-          topSupports: sr.supports.slice(0, 3).map((s) => ({
-            label: s.label,
-            price: s.price,
-            distancePct: s.distancePct,
-            tier: s.tier,
-            touches: s.touches,
-            timeframes: s.timeframes,
-            oiConfluence: s.oiConfluence ?? null,
-          })),
-        }
-      : null,
-    recentOiAnomalies: anomalies.map((a) => ({
-      strike: a.strike,
-      optt: a.optt,
-      category: a.category,
-      implication: a.implication,
-      oiDeltaPct: a.oiDeltaPct,
-      velocityMultiple: a.velocityMultiple,
-    })),
-    nearAtmCandidates: rawCandidates.slice(0, 12).map((c) => ({
-      strike: c.strike,
-      optt: c.optt,
-      ltp: c.ltp,
-      oi: c.oi,
-      oiChg: c.oiChg,
-      iv: c.iv ?? null,
-      delta: c.delta ?? null,
-    })),
-  });
+    bias: req.marketBias,
+    rt: `${req.realtimeDirection ?? 'NEUTRAL'}(${req.realtimeBullPct ?? 50}%)`,
+  };
+  const ct = compactTrendForPrompt(trend);
+  if (ct) scanPayload.tr = ct;
+  const csr = compactSrForPrompt(sr);
+  if (csr) scanPayload.sr = csr;
+  const canom = compactAnomaliesForPrompt(anomalies);
+  if (canom.length > 0) scanPayload.anom = canom;
+  scanPayload.cands = compactCandidatesForPrompt(rawCandidates, req.spot, 6);
+
+  const userPrompt = JSON.stringify(scanPayload);
 
   const parsed = await callGeminiStructuredJson<RawGeminiMarketScan>({
-    contents: `Run a live Bull vs Bear directional market scan and return JSON:\n${userPrompt}`,
+    contents: `Live Bull/Bear scan JSON:\n${userPrompt}`,
     systemInstruction,
+    preferLiteFirst: true,
     responseSchema: {
       type: Type.OBJECT,
       properties: {
@@ -1190,9 +1199,10 @@ export async function evaluateAlgoCycle(
 ): Promise<AlgoEvaluationResponse> {
   const posSig = req.openPositions
     .filter((p) => p.symbol === req.symbol)
-    .map((p) => `${p.key}:${p.heldMinutes}:${Math.round(p.unrealizedPnlPct)}`)
+    .map((p) => `${p.key}:${Math.floor(p.heldMinutes / 2)}:${Math.round(p.unrealizedPnlPct / 2)}`)
     .join(',');
-  const cacheKey = `${req.symbol}|${Math.round(ctx.chain.spot)}|${ctx.pcr.toFixed(2)}|${posSig}|${req.config.allowAutoEntry ? 1 : 0}${req.config.allowAutoExit ? 1 : 0}`;
+  const spotBucket = Math.round(ctx.chain.spot / Math.max(1, ctx.chain.spot * 0.0008));
+  const cacheKey = `${req.symbol}|${spotBucket}|${ctx.pcr.toFixed(2)}|${posSig}|${req.config.allowAutoEntry ? 1 : 0}${req.config.allowAutoExit ? 1 : 0}`;
   const now = Date.now();
   const cached = recentAlgoCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
@@ -1213,7 +1223,7 @@ export async function evaluateAlgoCycle(
             if (v.expiresAt <= cutoff) recentAlgoCache.delete(k);
           }
         }
-        recentAlgoCache.set(cacheKey, { expiresAt: Date.now() + 15_000, result });
+        recentAlgoCache.set(cacheKey, { expiresAt: Date.now() + 60_000, result });
       }
       return result;
     })
@@ -1320,6 +1330,95 @@ async function computeAlgoCycle(
     },
   ];
 
+  // Shared multi-factor directional scorer (price trend + 3h move + EMA9/21 + intraday OI flow + PCR)
+  // Prevents static low MCX PCR or risk-exit shortcuts (Time-Stop / SL / Target) from mislabeling direction.
+  const computeMultiFactorDirection = (
+    riskExitLabel?: 'Stop-Loss Hit' | 'Target Hit' | 'Algo Time-Stop',
+  ): { direction: 'BULL' | 'BEAR' | 'NEUTRAL'; confidencePct: number; note: string } => {
+    let score = 0;
+    const bullParts: string[] = [];
+    const bearParts: string[] = [];
+
+    if (trend?.intradayTrend === 'Uptrend') {
+      score += 26;
+      bullParts.push(`Uptrend (${spotDayPct >= 0 ? '+' : ''}${spotDayPct.toFixed(2)}%)`);
+    } else if (trend?.intradayTrend === 'Downtrend') {
+      score -= 26;
+      bearParts.push(`Downtrend (${spotDayPct >= 0 ? '+' : ''}${spotDayPct.toFixed(2)}%)`);
+    } else if (spotDayPct > 0.25) {
+      score += 10;
+      bullParts.push(`Spot +${spotDayPct.toFixed(2)}%`);
+    } else if (spotDayPct < -0.25) {
+      score -= 10;
+      bearParts.push(`Spot ${spotDayPct.toFixed(2)}%`);
+    }
+
+    if (trend?.spotChange3hPct !== null && trend?.spotChange3hPct !== undefined) {
+      if (trend.spotChange3hPct >= 0.25) {
+        score += 10;
+        bullParts.push(`3h +${trend.spotChange3hPct.toFixed(2)}%`);
+      } else if (trend.spotChange3hPct <= -0.25) {
+        score -= 10;
+        bearParts.push(`3h ${trend.spotChange3hPct.toFixed(2)}%`);
+      }
+    }
+
+    if (emaSpreadPct !== null) {
+      if (emaSpreadPct > 0.05) {
+        score += 14;
+        bullParts.push('EMA9>EMA21');
+      } else if (emaSpreadPct < -0.05) {
+        score -= 14;
+        bearParts.push('EMA9<EMA21');
+      }
+    }
+
+    if (ctx.netPutCallOiChg > 0) {
+      score += 18;
+      bullParts.push(`intraday Put writing (${fmtLakhs(ctx.netPutCallOiChg)})`);
+    } else if (ctx.netPutCallOiChg < 0) {
+      score -= 18;
+      bearParts.push(`intraday Call writing (${fmtLakhs(ctx.netPutCallOiChg)})`);
+    }
+
+    // MCX contracts structurally carry heavier legacy call OI, so weight static PCR slightly lighter on MCX
+    const pcrWeight = isMcx ? 12 : 18;
+    if (ctx.pcr >= 1.12) {
+      score += pcrWeight;
+      bullParts.push(`PCR ${ctx.pcr.toFixed(2)}`);
+    } else if (ctx.pcr <= 0.85) {
+      score -= pcrWeight;
+      bearParts.push(`PCR ${ctx.pcr.toFixed(2)}`);
+    }
+
+    const direction: 'BULL' | 'BEAR' | 'NEUTRAL' =
+      score >= 20 ? 'BULL' : score <= -20 ? 'BEAR' : 'NEUTRAL';
+    const confidencePct =
+      direction === 'NEUTRAL'
+        ? Math.min(58, Math.max(40, Math.round(52 - Math.abs(score) * 0.3)))
+        : Math.min(82, Math.max(54, Math.round(48 + Math.abs(score) * 0.38)));
+
+    const mainDrivers =
+      direction === 'BULL'
+        ? bullParts.slice(0, 3).join(', ')
+        : direction === 'BEAR'
+          ? bearParts.slice(0, 3).join(', ')
+          : 'mixed trend & OI signals';
+    const counterDrivers =
+      direction === 'BULL' && bearParts.length > 0
+        ? ` (despite ${bearParts.slice(0, 2).join(', ')})`
+        : direction === 'BEAR' && bullParts.length > 0
+          ? ` (despite ${bullParts.slice(0, 2).join(', ')})`
+          : '';
+
+    const biasSentence = `Script direction is ${direction} (${confidencePct}%) based on ${mainDrivers || 'live price & OI'}${counterDrivers}.`;
+    const note = riskExitLabel
+      ? `Risk-rule exit (${riskExitLabel}) is for trade protection only — it does not decide script direction. ${biasSentence}`
+      : biasSentence;
+
+    return { direction, confidencePct, note };
+  };
+
   // 1. Hard deterministic Stop-Loss / Target breach check before calling AI (safety net if browser ticks missed)
   const bracketBreachedPos = symbolOpenPositions.find((p) => {
     if (!req.config.allowAutoExit || p.liveLtp <= 0) return false;
@@ -1339,6 +1438,7 @@ async function computeAlgoCycle(
       bracketBreachedPos.target > 0 &&
       (isLong ? bracketBreachedPos.liveLtp >= bracketBreachedPos.target : bracketBreachedPos.liveLtp <= bracketBreachedPos.target);
     const triggerType: 'Target Hit' | 'Stop-Loss Hit' = hitTarget ? 'Target Hit' : 'Stop-Loss Hit';
+    const dirRead = computeMultiFactorDirection(triggerType);
     const exitReasonText = hitTarget
       ? `Hard Target reached: ${bracketBreachedPos.tsym} live LTP ₹${bracketBreachedPos.liveLtp.toFixed(2)} hit target ₹${bracketBreachedPos.target?.toFixed(2)} (${bracketBreachedPos.unrealizedPnlPct >= 0 ? '+' : ''}${bracketBreachedPos.unrealizedPnlPct.toFixed(1)}%) — locking profit immediately.`
       : `Hard Stop-Loss breached: ${bracketBreachedPos.tsym} live LTP ₹${bracketBreachedPos.liveLtp.toFixed(2)} crossed SL ${bracketBreachedPos.stopLoss ? `₹${bracketBreachedPos.stopLoss.toFixed(2)}` : `-${req.config.maxSlPct}%`} (${bracketBreachedPos.unrealizedPnlPct.toFixed(1)}%) — exiting immediately to cap drawdown.`;
@@ -1348,9 +1448,9 @@ async function computeAlgoCycle(
       spot,
       spotDayPct,
       pcr: ctx.pcr,
-      marketDirection:
-        ctx.marketBias === 'Bullish' ? 'BULL' : ctx.marketBias === 'Bearish' ? 'BEAR' : 'NEUTRAL',
-      confidencePct: 90,
+      marketDirection: dirRead.direction,
+      confidencePct: dirRead.confidencePct,
+      directionNote: dirRead.note,
       marketSummary: `${cfg.label} hard ${triggerType} enforced for ${bracketBreachedPos.tsym} @ ₹${bracketBreachedPos.liveLtp.toFixed(2)}.`,
       decision: 'EXIT_POSITION',
       selectedExch: bracketBreachedPos.exch,
@@ -1361,6 +1461,7 @@ async function computeAlgoCycle(
       selectedLtp: bracketBreachedPos.liveLtp,
       lotSize: ctx.chain.lotSize ?? cfg.lotSize,
       expiryLabel: ctx.chain.expiryLabel,
+      dteDays: Number(dteDays.toFixed(2)),
       slPct: effectiveSlCap,
       targetPct: req.config.targetPct,
       slPrice: bracketBreachedPos.stopLoss ?? null,
@@ -1389,6 +1490,7 @@ async function computeAlgoCycle(
       p.unrealizedPnlPct <= 5,
   );
   if (stalePos) {
+    const dirRead = computeMultiFactorDirection('Algo Time-Stop');
     const exitReasonText = `Time-stop triggered: ${stalePos.tsym} held ${stalePos.heldMinutes}m (cap ${effectiveMaxHoldMinutes}m${isLowDte ? ' low-DTE scalp cap' : ''}) at ${stalePos.unrealizedPnlPct >= 0 ? '+' : ''}${stalePos.unrealizedPnlPct.toFixed(1)}% P&L — exiting automatically to prevent theta decay bleed.`;
     return {
       symbol: req.symbol,
@@ -1396,9 +1498,9 @@ async function computeAlgoCycle(
       spot,
       spotDayPct,
       pcr: ctx.pcr,
-      marketDirection:
-        ctx.marketBias === 'Bullish' ? 'BULL' : ctx.marketBias === 'Bearish' ? 'BEAR' : 'NEUTRAL',
-      confidencePct: 85,
+      marketDirection: dirRead.direction,
+      confidencePct: dirRead.confidencePct,
+      directionNote: dirRead.note,
       marketSummary: `${cfg.label} time-stop rule triggered for ${stalePos.tsym} after ${stalePos.heldMinutes}m hold.`,
       decision: 'EXIT_POSITION',
       selectedExch: stalePos.exch,
@@ -1409,6 +1511,7 @@ async function computeAlgoCycle(
       selectedLtp: stalePos.liveLtp,
       lotSize: ctx.chain.lotSize ?? cfg.lotSize,
       expiryLabel: ctx.chain.expiryLabel,
+      dteDays: Number(dteDays.toFixed(2)),
       slPct: effectiveSlCap,
       targetPct: req.config.targetPct,
       slPrice: stalePos.stopLoss ?? null,
@@ -1430,97 +1533,102 @@ async function computeAlgoCycle(
   const hasOpenOnSymbol = symbolOpenPositions.length > 0;
   const slotsAvailable = req.totalOpenPositions < req.config.maxOpenPositions;
 
-  const dteGuidance = isLowDte
-    ? `LOW-DTE ADAPTIVE EXECUTION (${dteDays.toFixed(1)} DTE — EXPIRY GAMMA SESSION): Do NOT skip valid aligned setups solely because DTE is low; instead, adapt the trade structure: pick a 1-step ITM higher-delta strike (0.58-0.70 abs delta, NEVER OTM), use a tight scalp SL (8-${effectiveSlCap}%), realistic quick scalp Target (15-22%), and plan a fast <=30m hold to avoid expiry theta crush.`
-    : isNearExpiry
-      ? `NEAR-EXPIRY EXECUTION (${dteDays.toFixed(1)} DTE): Prefer ATM or 1-step ITM strikes (0.50-0.62 delta) and avoid chasing overextended moves against Max Pain.`
-      : `STANDARD DTE EXECUTION (${dteDays.toFixed(1)} DTE): Pick liquid ATM or slight-ITM strikes (~0.50-0.58 delta) with clean R:R >= 1.5.`;
-
-  const systemInstruction = `You are an autonomous, disciplined Indian ${isMcx ? 'MCX Commodity' : 'NSE/BSE Index'} F&O Algo Trader executing on a simulated paper trading desk every ${req.config.intervalMinutes} minutes.
-Evaluate live intraday price trend (EMA9 vs EMA21, 3h momentum, RSI), multi-timeframe verified S&R, PCR/OI flow, Max Pain, DTE, and any currently open positions, then decide ONE action:
-- If there is an OPEN position on ${req.symbol}: choose ONLY between "EXIT_POSITION" (if trend reversed, S&R invalidated, thesis broke, or profit protection warranted) OR "HOLD_POSITION" (if thesis, trend, and S&R remain intact). Set exitPositionKey to the exact open position key when exiting.
-- If there is NO open position on ${req.symbol}: choose between "ENTER_BUY_CE" (bullish trend + OI alignment), "ENTER_BUY_PE" (bearish trend + OI alignment), OR "WAIT" (counter-trend, choppy, or pressing directly into a strong S&R wall).
-STRICT RULES:
-1. MANDATORY TREND ALIGNMENT: NEVER pick ENTER_BUY_PE during an intraday Uptrend or when EMA9 > EMA21 on sideways tape (do NOT short solely on static low PCR when spot is holding bids or below Max Pain). NEVER pick ENTER_BUY_CE during an intraday Downtrend or when EMA9 < EMA21 on sideways tape.
-2. NEVER pick ENTER_BUY_CE when marketDirection is BEAR or NEUTRAL; NEVER pick ENTER_BUY_PE when marketDirection is BULL or NEUTRAL.
-3. Only choose ENTER_BUY_CE or ENTER_BUY_PE if confidencePct >= ${req.config.minConfidencePct} and there is clear room to the next verified MTF S&R level.
-4. ${dteGuidance}
-5. Keep slPct strictly between 8 and ${effectiveSlCap}, and targetPct between 15 and ${isLowDte ? 22 : Math.max(req.config.targetPct, 35)} (R:R >= 1.5).
-6. Always provide crystal-clear, auditable entryLogic (1-2 sentences + 2-3 bullet entryFactors) AND exitLogic (1-2 sentences + 2-3 bullet exitFactors describing either why we are exiting NOW, or the exact invalidation/profit exit plan for the entered/held position).
-7. Output valid JSON strictly matching the schema.`;
-
-  const userPrompt = JSON.stringify({
-    symbol: req.symbol,
-    label: cfg.label,
-    cadenceMinutes: req.config.intervalMinutes,
-    spot,
-    spotDayPct,
-    dteDays,
-    dteRegime,
-    maxPainStrike: maxPainStrike !== null && maxPainStrike > 0 ? maxPainStrike : null,
-    pcr: ctx.pcr,
-    marketBias: ctx.marketBias,
-    netPutCallOiChg: ctx.netPutCallOiChg,
-    intradayTrend: trend ?? null,
-    mtfSupportResistance: sr
-      ? {
-          proximityNote: sr.proximityNote,
-          timeframes: sr.timeframeSummaries,
-          topResistances: sr.resistances.slice(0, 3).map((r) => ({
-            label: r.label,
-            price: r.price,
-            distancePct: r.distancePct,
-            tier: r.tier,
-            touches: r.touches,
-            timeframes: r.timeframes,
-          })),
-          topSupports: sr.supports.slice(0, 3).map((s) => ({
-            label: s.label,
-            price: s.price,
-            distancePct: s.distancePct,
-            tier: s.tier,
-            touches: s.touches,
-            timeframes: s.timeframes,
-          })),
-        }
-      : null,
-    recentOiAnomalies: anomalies.map((a) => ({
-      strike: a.strike,
-      optt: a.optt,
-      category: a.category,
-      implication: a.implication,
-      oiDeltaPct: a.oiDeltaPct,
-    })),
-    openPositionsOnSymbol: symbolOpenPositions,
-    portfolioRisk: {
-      totalOpenPositions: req.totalOpenPositions,
-      maxOpenPositions: req.config.maxOpenPositions,
-      slotsAvailable,
-      availableMarginINR: Math.round(req.availableMargin),
-      lotsPerTrade: req.config.lotsPerTrade,
-      maxSlPct: req.config.maxSlPct,
+  // 3. Zero-Token Deterministic Pre-Filter: skip Gemini call when no trade action is even permitted
+  //    (no open position AND either auto-entry disabled or portfolio at max open position cap)
+  if (!hasOpenOnSymbol && (!req.config.allowAutoEntry || !slotsAvailable)) {
+    const dirRead = computeMultiFactorDirection();
+    const skipReason = !req.config.allowAutoEntry
+      ? 'Auto-entry is disabled — deterministic directional scan used (0 AI tokens).'
+      : `Max open position cap (${req.totalOpenPositions}/${req.config.maxOpenPositions}) reached — deterministic scan used (0 AI tokens).`;
+    return {
+      symbol: req.symbol,
+      evaluatedAt: Date.now(),
+      spot,
+      spotDayPct,
+      pcr: ctx.pcr,
+      marketDirection: dirRead.direction,
+      confidencePct: dirRead.confidencePct,
+      directionNote: dirRead.note,
+      marketSummary: `${cfg.label} at ₹${spot.toLocaleString('en-IN')} (${dirRead.direction} ${dirRead.confidencePct}%, PCR ${ctx.pcr.toFixed(2)}).`,
+      decision: 'WAIT',
+      selectedExch: null,
+      selectedToken: null,
+      selectedTsym: null,
+      selectedStrike: null,
+      selectedOptt: null,
+      selectedLtp: null,
+      lotSize: ctx.chain.lotSize ?? cfg.lotSize,
+      expiryLabel: ctx.chain.expiryLabel,
+      dteDays: Number(dteDays.toFixed(2)),
+      slPct: effectiveSlCap,
       targetPct: req.config.targetPct,
-      minConfidencePct: req.config.minConfidencePct,
-      maxHoldMinutes: req.config.maxHoldMinutes,
-      allowAutoEntry: req.config.allowAutoEntry,
-      allowAutoExit: req.config.allowAutoExit,
-    },
-    candidateContracts: hasOpenOnSymbol
-      ? []
-      : ctx.candidates.slice(0, 12).map((c) => ({
-          strike: c.strike,
-          optt: c.optt,
-          ltp: c.ltp,
-          oi: c.oi,
-          oiChg: c.oiChg,
-          iv: c.iv ?? null,
-          delta: c.delta ?? null,
-          theta: c.theta ?? null,
-        })),
-  });
+      slPrice: null,
+      targetPrice: null,
+      exitPositionKey: null,
+      exitTriggerType: null,
+      entryLogic: skipReason,
+      entryFactors: [
+        `Spot ${spotDayPct >= 0 ? '+' : ''}${spotDayPct.toFixed(2)}% · ${trend?.intradayTrend ?? 'Sideways'}${emaBiasTxt ? ` · ${emaBiasTxt}` : ''}`,
+        `PCR ${ctx.pcr.toFixed(2)} · Net PE-CE OI ${fmtLakhs(ctx.netPutCallOiChg)}`,
+      ],
+      exitLogic: 'No open position to manage.',
+      exitFactors: [],
+      conditionsChecked,
+      guardrailNotes: [skipReason],
+    };
+  }
+
+  const dteGuidance = isLowDte
+    ? `Low-DTE (${dteDays.toFixed(1)}d): pick 1-step ITM (0.58-0.70 delta, no OTM), SL 8-${effectiveSlCap}%, TGT 15-22%, <=30m scalp.`
+    : `Standard DTE (${dteDays.toFixed(1)}d): pick liquid ATM/1-step-ITM (0.50-0.60 delta), SL 8-${effectiveSlCap}%, TGT 15-${Math.max(req.config.targetPct, 35)}% (R:R>=1.5).`;
+
+  const systemInstruction = `Indian ${isMcx ? 'MCX' : 'NSE/BSE'} F&O Algo Trader (${req.config.intervalMinutes}m paper cycle). Output terse JSON only.
+Actions: ${hasOpenOnSymbol ? 'Open position exists: choose EXIT_POSITION (set exitPositionKey) or HOLD_POSITION only.' : 'No open position: choose ENTER_BUY_CE, ENTER_BUY_PE, or WAIT.'}
+Rules:
+1. Trend alignment: NEVER ENTER_BUY_PE on Uptrend or Sideways with EMA9>EMA21; NEVER ENTER_BUY_CE on Downtrend or Sideways with EMA9<EMA21.
+2. Match direction (CE=BULL, PE=BEAR), confidencePct>=${req.config.minConfidencePct}, and verify MTF S&R room.
+3. ${dteGuidance}
+4. Brevity: marketSummary <=16 words; entryLogic/exitLogic = 1 crisp sentence (<=22 words); entryFactors/exitFactors = 2 short items (<=12 words each).`;
+
+  const algoPayload: Record<string, unknown> = {
+    sym: req.symbol,
+    spot,
+    dayPct: spotDayPct,
+    dte: Number(dteDays.toFixed(1)),
+    exp: ctx.chain.expiryLabel,
+    pcr: ctx.pcr,
+    bias: ctx.marketBias,
+    netOi: fmtLakhs(ctx.netPutCallOiChg),
+  };
+  if (maxPainStrike !== null && maxPainStrike > 0) algoPayload.mp = maxPainStrike;
+  const ct = compactTrendForPrompt(trend);
+  if (ct) algoPayload.tr = ct;
+  const csr = compactSrForPrompt(sr);
+  if (csr) algoPayload.sr = csr;
+  const canom = compactAnomaliesForPrompt(anomalies);
+  if (canom.length > 0) algoPayload.anom = canom;
+
+  if (hasOpenOnSymbol) {
+    algoPayload.open = symbolOpenPositions.map((p) => ({
+      key: p.key,
+      tsym: p.tsym,
+      side: p.side,
+      avg: p.avgPrice,
+      ltp: p.liveLtp,
+      pnlPct: p.unrealizedPnlPct,
+      sl: p.stopLoss,
+      tgt: p.target,
+      heldMin: p.heldMinutes,
+    }));
+  } else {
+    algoPayload.risk = `minConf=${req.config.minConfidencePct},sl<=${effectiveSlCap}%,tgt=${req.config.targetPct}%,hold<=${effectiveMaxHoldMinutes}m,margin=${Math.round(req.availableMargin)}`;
+    algoPayload.cands = compactCandidatesForPrompt(ctx.candidates, spot, 6);
+  }
+
+  const userPrompt = JSON.stringify(algoPayload);
 
   const parsed = await callGeminiStructuredJson<RawGeminiAlgoDecision>({
-    contents: `Evaluate this scheduled F&O Algo Trader cycle and return JSON decision + entry/exit logic:\n${userPrompt}`,
+    contents: `Decide F&O algo action (JSON):\n${userPrompt}`,
     systemInstruction,
     responseSchema: {
       type: Type.OBJECT,
@@ -1818,6 +1926,7 @@ STRICT RULES:
     pcr: ctx.pcr,
     marketDirection,
     confidencePct,
+    directionNote: `AI read ${marketDirection} (${confidencePct}%) from ${trend?.intradayTrend ?? 'live'} trend (${spotDayPct >= 0 ? '+' : ''}${spotDayPct.toFixed(2)}%), MTF S&R, PCR ${ctx.pcr.toFixed(2)}, and intraday OI flow (${fmtLakhs(ctx.netPutCallOiChg)}).`,
     marketSummary:
       typeof parsed.marketSummary === 'string' && parsed.marketSummary.trim()
         ? parsed.marketSummary.trim()
@@ -1831,6 +1940,7 @@ STRICT RULES:
     selectedLtp,
     lotSize: ctx.chain.lotSize ?? cfg.lotSize,
     expiryLabel: ctx.chain.expiryLabel,
+    dteDays: Number(dteDays.toFixed(2)),
     slPct,
     targetPct,
     slPrice,

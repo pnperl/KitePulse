@@ -30,7 +30,12 @@ import { SignalsAlertsView } from './components/SignalsAlertsView.tsx';
 import { SupportResistancePanel } from './components/SupportResistancePanel.tsx';
 import { TradingChartPanel } from './components/TradingChartPanel.tsx';
 import { VpsDeployView } from './components/VpsDeployView.tsx';
-import { dispatchBrowserAnomalyNotification, playAnomalyChime } from './lib/alerts.ts';
+import {
+  dispatchAlgoTradeNotification,
+  dispatchBrowserAnomalyNotification,
+  playAlgoTradeChime,
+  playAnomalyChime,
+} from './lib/alerts.ts';
 import {
   appendAlgoCycleLog,
   loadAlgoState,
@@ -260,6 +265,7 @@ export default function App() {
   // Run live Paper Trading fill & SL/Target monitor safely via functional updater
   useEffect(() => {
     let triggeredEvent: string | null = null;
+    let closedAlgoEvents: Array<{ tsym: string; exitReason: string; netPnl: number }> = [];
     setPaperAccount((prev) => {
       const hasOpenOrders = prev.orders.some((o) => o.status === 'OPEN');
       const hasBrackets = prev.positions.some(
@@ -269,6 +275,22 @@ export default function App() {
       const { nextState, events } = processPaperTicks(prev, liveTicks);
       if (events.length > 0) {
         triggeredEvent = events[0];
+        const newClosedCount = nextState.closedTrades.length - prev.closedTrades.length;
+        if (newClosedCount > 0) {
+          const openAlgoKeys = new Set(
+            algoStateRef.current.trades
+              .filter((t) => t.status === 'OPEN')
+              .map((t) => t.tsym),
+          );
+          closedAlgoEvents = nextState.closedTrades
+            .slice(0, newClosedCount)
+            .filter((ct) => openAlgoKeys.has(ct.tsym))
+            .map((ct) => ({
+              tsym: ct.tsym,
+              exitReason: ct.exitReason,
+              netPnl: ct.netPnl,
+            }));
+        }
         paperAccountRef.current = nextState;
         return nextState;
       }
@@ -276,6 +298,21 @@ export default function App() {
     });
     if (triggeredEvent) {
       showPaperToast(triggeredEvent, 4500);
+    }
+    if (closedAlgoEvents.length > 0) {
+      const cfg = algoStateRef.current.config;
+      if (cfg.notifyOnExit) {
+        const first = closedAlgoEvents[0];
+        const tone = first.netPnl >= 0 ? 'exit_profit' : 'exit_loss';
+        playAlgoTradeChime(tone, cfg.chimePreset, cfg.chimeVolume);
+        if (cfg.browserNotifyAlgo) {
+          dispatchAlgoTradeNotification({
+            title: `Algo Exit · ${first.exitReason}`,
+            body: `${first.tsym} closed (${first.netPnl >= 0 ? '+' : ''}₹${Math.round(first.netPnl).toLocaleString('en-IN')})`,
+            tag: `algo-exit-${first.tsym}`,
+          });
+        }
+      }
     }
   }, [liveTicks, showPaperToast]);
 
@@ -490,6 +527,30 @@ export default function App() {
       setNotificationPermission(perm);
       if (perm === 'granted') {
         setBrowserAlertsEnabled(true);
+      }
+    } catch {
+      // Ignore permission prompt errors inside sandboxed iframes
+    }
+  };
+
+  const handleToggleAlgoBrowserAlerts = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return;
+    }
+    if (Notification.permission === 'granted') {
+      handleUpdateAlgoConfig({ browserNotifyAlgo: !algoStateRef.current.config.browserNotifyAlgo });
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      setNotificationPermission('denied');
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      setNotificationPermission(perm);
+      if (perm === 'granted') {
+        handleUpdateAlgoConfig({ browserNotifyAlgo: true });
       }
     } catch {
       // Ignore permission prompt errors inside sandboxed iframes
@@ -1126,6 +1187,7 @@ export default function App() {
               maxHoldMinutes: cfg.maxHoldMinutes,
               allowAutoEntry: cfg.allowAutoEntry,
               allowAutoExit: cfg.allowAutoExit,
+              rollExpiryUnder2Dte: cfg.rollExpiryUnder2Dte,
             },
             openPositions: openPosSnapshots,
             totalOpenPositions: totalOpenCount,
@@ -1283,6 +1345,16 @@ export default function App() {
                 exitFactors: data.exitFactors,
               };
               showPaperToast(`Algo Entered: ${data.selectedTsym} @ ₹${execPrice.toFixed(2)}`, 5000);
+              if (cfg.notifyOnEntry) {
+                playAlgoTradeChime('entry', cfg.chimePreset, cfg.chimeVolume);
+                if (cfg.browserNotifyAlgo) {
+                  dispatchAlgoTradeNotification({
+                    title: `Algo Entered · ${sym} ${data.selectedOptt}`,
+                    body: `BUY ${cfg.lotsPerTrade}L ${data.selectedTsym} @ ₹${execPrice.toFixed(2)} (SL ₹${liveSl.toFixed(2)} / TGT ₹${liveTgt.toFixed(2)})`,
+                    tag: `algo-entry-${data.selectedTsym}`,
+                  });
+                }
+              }
             } else {
               actionTaken = `Entry blocked: ${orderRes.message}`;
             }
@@ -1344,14 +1416,30 @@ export default function App() {
                 holdMinutes,
               };
               showPaperToast(`Algo Exited: ${targetPos.tsym} (${reason})`, 5000);
+              if (cfg.notifyOnExit) {
+                playAlgoTradeChime(
+                  netPnlRs >= 0 ? 'exit_profit' : 'exit_loss',
+                  cfg.chimePreset,
+                  cfg.chimeVolume,
+                );
+                if (cfg.browserNotifyAlgo) {
+                  dispatchAlgoTradeNotification({
+                    title: `Algo Exited · ${reason}`,
+                    body: `${targetPos.tsym} @ ₹${exitRefPrice.toFixed(2)} (${netPnlRs >= 0 ? '+' : ''}₹${Math.round(netPnlRs).toLocaleString('en-IN')})`,
+                    tag: `algo-exit-${targetPos.tsym}`,
+                  });
+                }
+              }
             }
           } else if (data.decision === 'HOLD_POSITION') {
             actionTaken = `Holding ${data.selectedTsym || sym} (thesis intact)`;
           } else {
-            actionTaken =
-              data.guardrailNotes.length > 0
-                ? `WAIT — ${data.guardrailNotes[0]}`
-                : `WAIT — ${data.marketSummary}`;
+            const blockingGuardrail = data.guardrailNotes.find(
+              (n) => !/^(Auto-rolled|Rolled expiry|Using next expiry)/i.test(n),
+            );
+            actionTaken = blockingGuardrail
+              ? `WAIT — ${blockingGuardrail}`
+              : `WAIT — ${data.marketSummary}`;
           }
 
           const cycleEntry: AlgoCycleLog = {
@@ -1359,9 +1447,14 @@ export default function App() {
             timestamp: data.evaluatedAt,
             symbol: sym,
             spot: data.spot,
+            spotDayPct: data.spotDayPct,
             pcr: data.pcr,
+            expiryLabel: data.expiryLabel,
+            dteDays: data.dteDays,
             marketDirection: data.marketDirection,
             confidencePct: data.confidencePct,
+            directionNote: data.directionNote,
+            exitTriggerType: data.exitTriggerType ?? null,
             decision: data.decision,
             actionTaken,
             acted,
@@ -2456,6 +2549,8 @@ export default function App() {
             lastError={algoLastError}
             liveTicks={liveTicks}
             openPaperPositions={paperAccount.positions.filter((p) => p.netQty !== 0)}
+            notificationPermission={notificationPermission}
+            onToggleAlgoBrowserAlerts={handleToggleAlgoBrowserAlerts}
             onUpdateConfig={handleUpdateAlgoConfig}
             onToggleEnabled={handleToggleAlgoEnabled}
             onRunCycleNow={runAlgoEvaluationCycle}

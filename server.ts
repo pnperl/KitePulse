@@ -664,6 +664,64 @@ async function buildAiTrendContext(
   };
 }
 
+async function loadNextExpiryOptionChain(
+  symbol: IndexSymbol,
+  requestedMode: DataMode,
+  session: ReturnType<typeof getFlattradeSession>,
+  currentRefTsym: string,
+): Promise<import('./src/types/market.ts').OptionChainResponse | null> {
+  try {
+    let expContracts: import('./src/types/market.ts').ExpiryContract[] = [];
+    if (requestedMode === 'groww' || requestedMode === 'yahoo') {
+      const altExp = await fetchAlternateExpiries(symbol, requestedMode);
+      expContracts = altExp.contracts || [];
+    } else if (requestedMode === 'live' && session) {
+      const liveExp = await fetchLiveExpiries(session.userId, session.jKey, symbol);
+      expContracts = liveExp.contracts || [];
+    } else {
+      expContracts = getSampleExpiries(symbol).contracts || [];
+    }
+
+    const nextExp =
+      expContracts.find(
+        (c) => Number.isFinite(c.dteDays) && c.dteDays >= 2 && c.tsym !== currentRefTsym,
+      ) ||
+      expContracts.find((c) => c.tsym !== currentRefTsym && Number.isFinite(c.dteDays) && c.dteDays > 1);
+
+    if (!nextExp) return null;
+
+    let rolledChain: import('./src/types/market.ts').OptionChainResponse | null = null;
+    if (requestedMode === 'groww' || requestedMode === 'yahoo') {
+      rolledChain = await fetchAlternateOptionChain(symbol, requestedMode, nextExp.tsym, 10, true);
+      if (/fallback|est/i.test(rolledChain.sourceLabel || '')) {
+        rolledChain = await fetchAlternateOptionChain(symbol, requestedMode, nextExp.tsym, 10, true);
+      }
+    } else if (requestedMode === 'live' && session) {
+      rolledChain = await fetchLiveOptionChain(
+        session.userId,
+        session.jKey,
+        symbol,
+        nextExp.tsym,
+        10,
+        streamManager,
+      );
+    } else {
+      rolledChain = getSampleOptionChain(symbol, nextExp.tsym, 10);
+    }
+
+    if (
+      rolledChain &&
+      rolledChain.rows.length > 0 &&
+      (requestedMode === 'sample' || !/fallback|est/i.test(rolledChain.sourceLabel || ''))
+    ) {
+      return rolledChain;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 app.post('/api/paper/ai-prompt', async (req, res) => {
   if (req.cookies?.[SESSION_COOKIE_NAME] && !isAllowedRequestOrigin(req.headers.origin)) {
     res.status(403).json({ error: 'Forbidden origin' });
@@ -737,34 +795,135 @@ app.post('/api/paper/ai-prompt', async (req, res) => {
     })
     .filter((c): c is NonNullable<typeof c> => c !== null);
 
+  const rawDteDays = Number.isFinite(Number(body['dteDays'])) ? Number(body['dteDays']) : 5;
+  const manualOverride = Boolean(body['manualOverride']);
+
   try {
+    let effExch = exch;
+    let effToken = token.slice(0, 20);
+    let effTsym = tsym;
+    let effStrike = strike;
+    let effOptt: 'CE' | 'PE' = optt === 'PE' ? 'PE' : 'CE';
+    let effLtp = ltp;
+    let effDteDays = rawDteDays;
+    let effIv = Number.isFinite(Number(body['iv'])) ? Number(body['iv']) : undefined;
+    let effDelta = Number.isFinite(Number(body['delta'])) ? Number(body['delta']) : undefined;
+    let effTheta = Number.isFinite(Number(body['theta'])) ? Number(body['theta']) : undefined;
+    let effOi = Number.isFinite(Number(body['oi'])) ? Number(body['oi']) : undefined;
+    let effOiChg = Number.isFinite(Number(body['oiChg'])) ? Number(body['oiChg']) : undefined;
+    let effSpot = Number.isFinite(spot) && spot > 0 ? spot : strike;
+    let effLotSize = Number.isFinite(Number(body['lotSize'])) ? Number(body['lotSize']) : INDEX_CONFIGS[symbol].lotSize;
+    let effCandidates: import('./src/types/market.ts').AiCandidateContract[] = candidates;
+    let rolledPaperNote: string | null = null;
+
+    // Never skip when DTE < 2: automatically switch to the next expiry (>= 2 DTE) option chain
+    if (!manualOverride && effDteDays < 2) {
+      const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+      const session = requestedMode === 'live' ? getFlattradeSession(sid) : null;
+      const rolledChain = await loadNextExpiryOptionChain(symbol, requestedMode, session, '');
+      if (rolledChain && rolledChain.rows.length > 0) {
+        const atmIdx = rolledChain.rows.findIndex((r) => r.strike === rolledChain.atm);
+        const center = atmIdx >= 0 ? atmIdx : Math.floor(rolledChain.rows.length / 2);
+        const nearSlice = rolledChain.rows.slice(
+          Math.max(0, center - 4),
+          Math.min(rolledChain.rows.length, center + 5),
+        );
+        const nextCandidates: import('./src/types/market.ts').AiCandidateContract[] = [];
+        for (const r of nearSlice) {
+          if (r.CE && r.CE.lp > 0) {
+            nextCandidates.push({
+              exch: r.CE.exch,
+              token: r.CE.token,
+              tsym: r.CE.tsym,
+              strike: r.strike,
+              optt: 'CE',
+              ltp: r.CE.lp,
+              oi: r.CE.oi,
+              oiChg: r.CE.oiChg,
+              iv: r.CE.iv,
+              delta: r.CE.delta,
+              theta: r.CE.theta,
+            });
+          }
+          if (r.PE && r.PE.lp > 0) {
+            nextCandidates.push({
+              exch: r.PE.exch,
+              token: r.PE.token,
+              tsym: r.PE.tsym,
+              strike: r.strike,
+              optt: 'PE',
+              ltp: r.PE.lp,
+              oi: r.PE.oi,
+              oiChg: r.PE.oiChg,
+              iv: r.PE.iv,
+              delta: r.PE.delta,
+              theta: r.PE.theta,
+            });
+          }
+        }
+        if (nextCandidates.length > 0) {
+          effCandidates = nextCandidates;
+          effDteDays = rolledChain.dteDays;
+          effSpot = rolledChain.spot > 0 ? rolledChain.spot : effSpot;
+          effLotSize = rolledChain.lotSize || effLotSize;
+          const sameSide = nextCandidates.filter((c) => c.optt === effOptt);
+          const matched =
+            sameSide.find((c) => c.strike === effStrike) ||
+            (sameSide.length > 0
+              ? sameSide.reduce((best, cur) =>
+                  Math.abs(cur.strike - effStrike) < Math.abs(best.strike - effStrike) ? cur : best,
+                )
+              : nextCandidates[0]);
+          if (matched) {
+            effExch = matched.exch;
+            effToken = matched.token;
+            effTsym = matched.tsym;
+            effStrike = matched.strike;
+            effOptt = matched.optt;
+            effLtp = matched.ltp;
+            effIv = matched.iv;
+            effDelta = matched.delta;
+            effTheta = matched.theta;
+            effOi = matched.oi;
+            effOiChg = matched.oiChg;
+          }
+          rolledPaperNote = `Auto-selected next expiry ${rolledChain.expiryLabel} (${rolledChain.dteDays.toFixed(1)} DTE) instead of <2 DTE near expiry.`;
+        }
+      }
+    }
+
     const trendContext = await buildAiTrendContext(symbol, requestedMode);
     const plan = await generateAiPaperOrderPrompt({
       symbol,
-      exch,
-      token: token.slice(0, 20),
-      tsym,
-      strike,
-      optt,
-      ltp,
-      spot: Number.isFinite(spot) && spot > 0 ? spot : strike,
+      exch: effExch,
+      token: effToken,
+      tsym: effTsym,
+      strike: effStrike,
+      optt: effOptt,
+      ltp: effLtp,
+      spot: effSpot,
       pcr: Number.isFinite(Number(body['pcr'])) ? Number(body['pcr']) : 1,
-      lotSize: Number.isFinite(Number(body['lotSize'])) ? Number(body['lotSize']) : INDEX_CONFIGS[symbol].lotSize,
+      lotSize: effLotSize,
       lots: Number.isFinite(Number(body['lots'])) ? Number(body['lots']) : 1,
-      dteDays: Number.isFinite(Number(body['dteDays'])) ? Number(body['dteDays']) : 5,
-      iv: Number.isFinite(Number(body['iv'])) ? Number(body['iv']) : undefined,
-      delta: Number.isFinite(Number(body['delta'])) ? Number(body['delta']) : undefined,
-      theta: Number.isFinite(Number(body['theta'])) ? Number(body['theta']) : undefined,
-      oi: Number.isFinite(Number(body['oi'])) ? Number(body['oi']) : undefined,
-      oiChg: Number.isFinite(Number(body['oiChg'])) ? Number(body['oiChg']) : undefined,
+      dteDays: effDteDays,
+      iv: effIv,
+      delta: effDelta,
+      theta: effTheta,
+      oi: effOi,
+      oiChg: effOiChg,
       signalCategory: String(body['signalCategory'] || 'Live Market Signal').slice(0, 80),
-      signalSummary: String(body['signalSummary'] || `${strike} ${optt} active strike`).slice(0, 240),
+      signalSummary: String(body['signalSummary'] || `${effStrike} ${effOptt} active strike`).slice(0, 240),
       signalImplication,
       marketBias,
-      candidates,
-      manualOverride: Boolean(body['manualOverride']),
+      candidates: effCandidates,
+      manualOverride,
       trendContext,
     });
+    if (rolledPaperNote) {
+      plan.strikeSelectionNote = plan.strikeSelectionNote
+        ? `${rolledPaperNote} ${plan.strikeSelectionNote}`
+        : rolledPaperNote;
+    }
     res.json(plan);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to generate AI order analysis.';
@@ -934,6 +1093,7 @@ app.post('/api/algo/evaluate', async (req, res) => {
     maxHoldMinutes: Math.max(15, Math.min(360, Math.round(Number(rawCfg['maxHoldMinutes']) || 90))),
     allowAutoEntry: rawCfg['allowAutoEntry'] !== false,
     allowAutoExit: rawCfg['allowAutoExit'] !== false,
+    rollExpiryUnder2Dte: rawCfg['rollExpiryUnder2Dte'] !== false,
   };
 
   const rawPositions = Array.isArray(body['openPositions']) ? body['openPositions'] : [];
@@ -1001,22 +1161,42 @@ app.post('/api/algo/evaluate', async (req, res) => {
     }
     anomalyEngine.registerChainSnapshot(chain);
 
-    const isSyntheticFallback =
-      requestedMode !== 'sample' && /fallback|est/i.test(chain.sourceLabel || '');
-
-    // Build lookup map of fresh live exchange LTPs from this chain so open positions never use stale browser ticks
+    // Build lookup map of fresh live exchange LTPs from near-expiry chain first so existing open positions never lose live pricing
     const freshLegLtpByKey = new Map<string, number>();
     const freshLegLtpByTsym = new Map<string, number>();
-    for (const r of chain.rows) {
-      if (r.CE && r.CE.lp > 0) {
-        freshLegLtpByKey.set(`${r.CE.exch}|${r.CE.token}`, r.CE.lp);
-        freshLegLtpByTsym.set(r.CE.tsym, r.CE.lp);
+    const indexChainLegs = (targetChain: import('./src/types/market.ts').OptionChainResponse) => {
+      for (const r of targetChain.rows) {
+        if (r.CE && r.CE.lp > 0) {
+          freshLegLtpByKey.set(`${r.CE.exch}|${r.CE.token}`, r.CE.lp);
+          freshLegLtpByTsym.set(r.CE.tsym, r.CE.lp);
+        }
+        if (r.PE && r.PE.lp > 0) {
+          freshLegLtpByKey.set(`${r.PE.exch}|${r.PE.token}`, r.PE.lp);
+          freshLegLtpByTsym.set(r.PE.tsym, r.PE.lp);
+        }
       }
-      if (r.PE && r.PE.lp > 0) {
-        freshLegLtpByKey.set(`${r.PE.exch}|${r.PE.token}`, r.PE.lp);
-        freshLegLtpByTsym.set(r.PE.tsym, r.PE.lp);
+    };
+    indexChainLegs(chain);
+
+    // Never skip on DTE < 2: automatically switch to the next expiry (>= 2 DTE) option chain
+    let rolledExpiryNote: string | null = null;
+    if (config.rollExpiryUnder2Dte && Number.isFinite(chain.dteDays) && chain.dteDays < 2) {
+      const rolledChain = await loadNextExpiryOptionChain(
+        symbol,
+        requestedMode,
+        session,
+        chain.refTsym || '',
+      );
+      if (rolledChain && rolledChain.rows.length > 0) {
+        rolledExpiryNote = `Auto-rolled to next expiry ${rolledChain.expiryLabel} (${rolledChain.dteDays.toFixed(1)} DTE) from near-expiry ${chain.expiryLabel} (${chain.dteDays.toFixed(1)} DTE).`;
+        chain = rolledChain;
+        indexChainLegs(chain);
+        anomalyEngine.registerChainSnapshot(chain);
       }
     }
+
+    const isSyntheticFallback =
+      requestedMode !== 'sample' && /fallback|est/i.test(chain.sourceLabel || '');
 
     const syncedOpenPositions = openPositions.map((p) => {
       const freshLtp = freshLegLtpByKey.get(p.key) ?? freshLegLtpByTsym.get(p.tsym);
@@ -1126,6 +1306,10 @@ app.post('/api/algo/evaluate', async (req, res) => {
         recentAnomalies,
       },
     );
+
+    if (rolledExpiryNote) {
+      result.guardrailNotes = [...result.guardrailNotes, rolledExpiryNote];
+    }
 
     if (isSyntheticFallback) {
       result.guardrailNotes = [
@@ -1314,14 +1498,49 @@ app.post('/api/paper/check-brackets', async (req, res) => {
 
           const byKey = new Map<string, import('./src/types/market.ts').OptionLeg>();
           const byTsym = new Map<string, import('./src/types/market.ts').OptionLeg>();
-          for (const row of chain.rows) {
-            if (row.CE && row.CE.lp > 0) {
-              byKey.set(`${row.CE.exch}|${row.CE.token}`, row.CE);
-              byTsym.set(row.CE.tsym, row.CE);
+          const addRows = (c: import('./src/types/market.ts').OptionChainResponse) => {
+            for (const row of c.rows) {
+              if (row.CE && row.CE.lp > 0) {
+                byKey.set(`${row.CE.exch}|${row.CE.token}`, row.CE);
+                byTsym.set(row.CE.tsym, row.CE);
+              }
+              if (row.PE && row.PE.lp > 0) {
+                byKey.set(`${row.PE.exch}|${row.PE.token}`, row.PE);
+                byTsym.set(row.PE.tsym, row.PE);
+              }
             }
-            if (row.PE && row.PE.lp > 0) {
-              byKey.set(`${row.PE.exch}|${row.PE.token}`, row.PE);
-              byTsym.set(row.PE.tsym, row.PE);
+          };
+          addRows(chain);
+
+          // If any open position is on a rolled next expiry (not found in near expiry), check next expiry too
+          const hasUnmatched = posList.some(
+            (p) => !byKey.has(p.key) && !(p.tsym && byTsym.has(p.tsym)),
+          );
+          if (hasUnmatched) {
+            try {
+              let expContracts: import('./src/types/market.ts').ExpiryContract[] = [];
+              if (requestedMode === 'groww' || requestedMode === 'yahoo') {
+                expContracts = (await fetchAlternateExpiries(sym, requestedMode)).contracts || [];
+              } else if (requestedMode === 'live' && session) {
+                expContracts = (await fetchLiveExpiries(session.userId, session.jKey, sym)).contracts || [];
+              } else {
+                expContracts = getSampleExpiries(sym).contracts || [];
+              }
+              const nextExp = expContracts.find((e) => e.tsym !== chain.refTsym && e.dteDays >= 2) || expContracts[1];
+              if (nextExp) {
+                let nextChain: import('./src/types/market.ts').OptionChainResponse | null = null;
+                if (requestedMode === 'groww' || requestedMode === 'yahoo') {
+                  nextChain = await fetchAlternateOptionChain(sym, requestedMode, nextExp.tsym, 12, true);
+                  if (/fallback|est/i.test(nextChain.sourceLabel || '')) nextChain = null;
+                } else if (requestedMode === 'live' && session) {
+                  nextChain = await fetchLiveOptionChain(session.userId, session.jKey, sym, nextExp.tsym, 12, streamManager);
+                } else {
+                  nextChain = getSampleOptionChain(sym, nextExp.tsym, 12);
+                }
+                if (nextChain) addRows(nextChain);
+              }
+            } catch {
+              // Ignore secondary expiry lookup failure
             }
           }
 
